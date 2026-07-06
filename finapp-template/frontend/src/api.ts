@@ -1,0 +1,163 @@
+// src/api.ts — client minimale per il backend grafo.
+
+export interface GraphNode {
+  id: string;
+  titolo: string;
+  url_pdf: string | null;
+  url_pdf_en?: string | null;
+  url_video?: string | null;
+  x: number | null;
+  y: number | null;
+  x3?: number | null;
+  y3?: number | null;
+  z3?: number | null;
+  categorie: Record<string, number> | null;
+}
+
+export interface GraphData {
+  nodes: GraphNode[];
+}
+
+// Connessione concettuale documento↔documento individuata dall'AI.
+export interface Connection {
+  id: string;
+  fileAId: string;
+  fileBId: string;
+  concept: string;
+  kind: string; // tipo di relazione → colore della linea
+  explanation: string | null;
+  snippetA: string | null;
+  snippetB: string | null;
+  strength: number; // 0..1
+}
+
+export interface CategoryPosition {
+  name: string;
+  continent: string;
+  x: number;
+  y: number;
+  x3: number;
+  y3: number;
+  z3: number;
+}
+
+export interface FileItem {
+  id: string;
+  titolo: string;
+  url_pdf: string | null;
+  url_pdf_en?: string | null;
+  url_video?: string | null;
+  pos_x: number | null;
+  pos_y: number | null;
+  categorie: Record<string, number> | null;
+  createdAt: string;
+}
+
+// Errore API che porta con sé il codice (es. 'DUPLICATE') per gestirlo nella UI.
+export class ApiError extends Error {
+  code?: string;
+  constructor(message: string, code?: string) { super(message); this.code = code; }
+}
+
+const TOKEN_KEY = 'grafo_access_token';
+
+export function getToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+export function setToken(token: string | null): void {
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
+/**
+ * URL same-origin per riprodurre il video di un documento. Passa attraverso il
+ * proxy di streaming del backend (locale o Drive), col token in query perché i
+ * tag <video> non possono inviare l'header Authorization.
+ */
+export function videoStreamUrl(fileId: string): string {
+  const token = getToken();
+  return `/api/files/${fileId}/video/stream${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+}
+
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const token = getToken();
+  const headers = new Headers(options.headers);
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  if (options.body && !(options.body instanceof FormData)) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(`/api${path}`, { ...options, headers, credentials: 'include' });
+
+  const data = res.status === 204 ? null : await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new ApiError((data && (data.message || data.error)) || `Error ${res.status}`, data?.error);
+  }
+  return data as T;
+}
+
+export const api = {
+  register(body: { email: string; username: string; password: string; confirm_password: string }) {
+    return request<{ access_token: string }>('/auth/register', { method: 'POST', body: JSON.stringify(body) });
+  },
+  login(body: { email: string; password: string }) {
+    return request<{ access_token: string }>('/auth/login', { method: 'POST', body: JSON.stringify(body) });
+  },
+  me() {
+    return request<{ id: string; username: string; email: string }>('/auth/me');
+  },
+  uploadPdf(file: File, slot?: 'primary' | 'secondary') {
+    const form = new FormData();
+    form.append('pdf', file);
+    if (slot) form.append('slot', slot);
+    return request<{ message: string; file: FileItem }>('/files/upload', { method: 'POST', body: form });
+  },
+  renameFile(id: string, titolo: string) {
+    return request<{ message: string; file: FileItem }>(`/files/${id}`, { method: 'PATCH', body: JSON.stringify({ titolo }) });
+  },
+  attachPdf(id: string, file: File, slot?: 'primary' | 'secondary') {
+    const form = new FormData();
+    form.append('pdf', file);
+    if (slot) form.append('slot', slot);
+    return request<{ message: string; file: FileItem; slot: 'primary' | 'secondary' }>(`/files/${id}/pdf`, { method: 'POST', body: form });
+  },
+  listFiles() {
+    return request<{ files: FileItem[] }>('/files');
+  },
+  graph() {
+    return request<GraphData>('/graph/points');
+  },
+  categories() {
+    return request<{ categories: CategoryPosition[] }>('/graph/categories');
+  },
+  connections() {
+    return request<{ connections: Connection[] }>('/graph/connections');
+  },
+  rebuildConnections(replace = false) {
+    return request<{ connections: Connection[]; count: number; added?: number }>('/graph/connections/rebuild', {
+      method: 'POST',
+      body: JSON.stringify({ replace }),
+    });
+  },
+  clearConnections() {
+    return request<{ connections: Connection[]; count: number }>('/graph/connections', { method: 'DELETE' });
+  },
+  deleteConnections(ids: string[]) {
+    return request<{ connections: Connection[]; count: number }>('/graph/connections/delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    });
+  },
+  deleteFile(id: string) {
+    return request<{ message: string }>(`/files/${id}`, { method: 'DELETE' });
+  },
+  uploadVideo(id: string, file: File) {
+    const form = new FormData();
+    form.append('video', file);
+    return request<{ message: string; file: FileItem }>(`/files/${id}/video`, { method: 'POST', body: form });
+  },
+  deleteVideo(id: string) {
+    return request<{ message: string }>(`/files/${id}/video`, { method: 'DELETE' });
+  },
+};

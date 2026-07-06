@@ -1,0 +1,31 @@
+/* Animazioni e stili specifici del grafo SVG (il resto è Tailwind / index.html). */
+
+@keyframes pop { from { transform: scale(0); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+@keyframes pulse { 0% { transform: scale(0.7); opacity: 0.7; } 100% { transform: scale(2.1); opacity: 0; } }
+@keyframes fadeUp { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+.anim-fadeUp { animation: fadeUp 0.25s ease both; }
+
+/* Etichette macro-aree (solo testo) */
+.macro-label { font-weight: 700; letter-spacing: 0.5px; pointer-events: none; text-transform: uppercase; transition: opacity 0.3s ease; }
+
+/* Poli e etichette categoria (compaiono con lo zoom) */
+.pole { transition: opacity 0.3s ease; }
+.cat-label { pointer-events: none; transition: opacity 0.3s ease; }
+
+/* Connessioni: curve continue, fluide, con leggero bagliore */
+.edge {
+  stroke-linecap: round;
+  transition: opacity 0.25s;
+  filter: drop-shadow(0 0 1px rgba(208, 188, 255, 0.5));
+}
+.gravity {
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+/* Nodi documento */
+.node { transition: opacity 0.25s; cursor: pointer; }
+.enter { animation: pop 0.5s cubic-bezier(0.2, 0.9, 0.2, 1) backwards; transform-box: fill-box; transform-origin: center; }
+.pulse-ring { fill: none; transform-box: fill-box; transform-origin: center; animation: pulse 2s ease-out infinite; }
+.node-label { font-weight: 600; paint-order: stroke; stroke: rgba(0, 0, 0, 0.7); stroke-width: 7px; pointer-events: none; }

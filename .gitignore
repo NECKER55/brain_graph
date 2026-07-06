@@ -1,0 +1,56 @@
+# === Dependencies ===
+node_modules/
+.pnp/
+.pnp.js
+
+# === Build output ===
+dist/
+build/
+out/
+*.tsbuildinfo
+
+# === Environment / secrets ===
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# === Logs ===
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# === Runtime / uploads / user data ===
+backend/uploads/
+uploads/
+
+# === Prisma ===
+# generated client is regenerated from schema; local db files
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# === Testing / coverage ===
+coverage/
+.nyc_output/
+
+# === Caches ===
+.cache/
+.vite/
+.eslintcache
+.parcel-cache/
+
+# === Editor / IDE ===
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# === OS ===
+.DS_Store
+Thumbs.db

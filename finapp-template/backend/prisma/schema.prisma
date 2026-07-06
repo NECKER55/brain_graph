@@ -1,0 +1,93 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Credenziali {
+  id        String   @id @default(uuid())
+  email     String   @unique
+  password  String
+  createdAt DateTime @default(now())
+  Persona   Persona?
+}
+
+model Persona {
+  id            String       @id @default(uuid())
+  username      String       @unique
+  credenzialiId String       @unique
+  credenziali   Credenziali  @relation(fields: [credenzialiId], references: [id], onDelete: Cascade)
+  createdAt     DateTime     @default(now())
+  files         File[]
+  connections   Connection[]
+}
+
+model File {
+  id        String   @id @default(uuid())
+  personaId String
+  persona   Persona  @relation(fields: [personaId], references: [id])
+  // PDF secondario (lingua non inglese, es. originale italiano).
+  url_pdf   String?
+  // PDF primario in inglese: ha la precedenza all'apertura del nodo.
+  url_pdf_en String?
+  // SHA-256 del contenuto PDF caricato per questo nodo: rileva i doppioni.
+  sha256    String?
+  // Video opzionale (uno solo) associato al PDF, mostrato sotto il pallino 3D.
+  url_video String?
+  titolo    String
+  testo     String?
+  // Percentuali di pertinenza per categoria assegnate dal modello AI.
+  // Mappa { "<categoria>": <frazione 0..1> } con solo le categorie pertinenti.
+  categorie Json?    @db.JsonB
+  metadata  Json?    @db.JsonB
+  // Coordinate del nodo nel grafo 2D (media pesata delle posizioni di categoria).
+  pos_x     Float?
+  pos_y     Float?
+  // Coordinate 3D (dentro la sfera) per la vista tridimensionale.
+  pos_x3    Float?
+  pos_y3    Float?
+  pos_z3    Float?
+  createdAt DateTime @default(now())
+  // Connessioni concettuali documento↔documento individuate dall'AI (in entrambe
+  // le direzioni: questo file può essere il lato A o il lato B della coppia).
+  connectionsA Connection[] @relation("ConnectionFileA")
+  connectionsB Connection[] @relation("ConnectionFileB")
+}
+
+// Connessione concettuale tra due documenti, individuata in blocco dall'AI quando
+// l'utente preme "collega gli appunti". Rappresenta un concetto/teorema/frase
+// ripreso (anche implicitamente) in entrambi i PDF; conserva le frasi verbatim
+// di supporto così l'utente vede *dove* nasce il legame. È pensata per essere
+// sempre visibile nel grafo ed evidenziabile all'hover.
+model Connection {
+  id          String   @id @default(uuid())
+  personaId   String
+  persona     Persona  @relation(fields: [personaId], references: [id], onDelete: Cascade)
+  fileAId     String
+  fileBId     String
+  fileA       File     @relation("ConnectionFileA", fields: [fileAId], references: [id], onDelete: Cascade)
+  fileB       File     @relation("ConnectionFileB", fields: [fileBId], references: [id], onDelete: Cascade)
+  // Etichetta breve del concetto condiviso (es. "Teorema del limite centrale").
+  concept     String
+  // Tipo di relazione (determina il colore della linea): "same_concept",
+  // "applies", "builds_on", "contrast".
+  kind        String   @default("same_concept")
+  // true se ENTRAMBI i documenti avevano il PDF inglese al momento del calcolo:
+  // serve a sostituire i legami non-inglesi quando l'inglese diventa disponibile.
+  english     Boolean  @default(false)
+  // Spiegazione di come il concetto lega i due documenti.
+  explanation String?
+  // Frase verbatim del documento A (e B) che esprime il concetto condiviso.
+  snippetA    String?
+  snippetB    String?
+  // Forza/affidabilità del legame (0..1), usata per spessore/opacità della linea.
+  strength    Float    @default(0.5)
+  createdAt   DateTime @default(now())
+
+  @@index([personaId])
+  @@index([fileAId])
+  @@index([fileBId])
+}

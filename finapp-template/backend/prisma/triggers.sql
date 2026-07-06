@@ -1,0 +1,21 @@
+-- =============================================================
+-- Custom triggers and functions for the 'grafo' project.
+-- This file should be executed after `prisma migrate deploy`.
+--
+-- Add your custom SQL for triggers, functions, or other
+-- database objects that are not managed by Prisma Schema.
+-- =============================================================
+
+-- Example:
+-- CREATE OR REPLACE FUNCTION fn_my_trigger()
+-- RETURNS TRIGGER AS $$
+-- BEGIN
+--   -- trigger logic here
+--   RETURN NEW;
+-- END;
+-- $$ LANGUAGE plpgsql;
+--
+-- CREATE TRIGGER trg_my_trigger
+--   BEFORE INSERT ON "File"
+--   FOR EACH ROW
+--   EXECUTE FUNCTION fn_my_trigger();
