@@ -1,7 +1,7 @@
 // src/App.tsx
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, ApiError, getToken, setToken,
+  api, ApiError, getToken, setToken, pdfStreamUrl,
   type CategoryPosition, type Connection, type FileItem, type GraphData, type GraphNode,
 } from './api';
 import { Graph } from './Graph';
@@ -659,12 +659,12 @@ function FocusPanel({ node, onClose, onDelete }: { node: GraphNode; onClose: () 
         <div className="flex items-center gap-2">
           {/* Primario (inglese) ha la precedenza; mostriamo anche il secondario se c'è. */}
           {node.url_pdf_en && (
-            <a href={node.url_pdf_en} target="_blank" rel="noreferrer" className="flex-1 text-center text-[13px] text-on-primary bg-primary/90 hover:bg-primary rounded-lg py-2 transition flex items-center justify-center gap-1">
+            <a href={pdfStreamUrl(node.id, 'primary')} target="_blank" rel="noreferrer" className="flex-1 text-center text-[13px] text-on-primary bg-primary/90 hover:bg-primary rounded-lg py-2 transition flex items-center justify-center gap-1">
               <span className="material-symbols-outlined text-[18px]">open_in_new</span> Open EN
             </a>
           )}
           {node.url_pdf && (
-            <a href={node.url_pdf} target="_blank" rel="noreferrer" className={`flex-1 text-center text-[13px] rounded-lg py-2 transition flex items-center justify-center gap-1 ${node.url_pdf_en ? 'text-on-surface-variant bg-surface-container/60 hover:bg-surface-container' : 'text-on-primary bg-primary/90 hover:bg-primary'}`}>
+            <a href={pdfStreamUrl(node.id, 'secondary')} target="_blank" rel="noreferrer" className={`flex-1 text-center text-[13px] rounded-lg py-2 transition flex items-center justify-center gap-1 ${node.url_pdf_en ? 'text-on-surface-variant bg-surface-container/60 hover:bg-surface-container' : 'text-on-primary bg-primary/90 hover:bg-primary'}`}>
               <span className="material-symbols-outlined text-[18px]">open_in_new</span> {node.url_pdf_en ? 'Original' : 'Open'}
             </a>
           )}

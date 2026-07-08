@@ -11,6 +11,7 @@ import {
   uploadVideo,
   deleteVideo,
   streamVideo,
+  streamPdf,
 } from '../controllers/files.controller';
 import { AuthRequest } from '../types';
 
@@ -58,5 +59,7 @@ filesRouter.post('/:id/video', authenticate, uploadVideoMw.single('video'), (req
 filesRouter.delete('/:id/video', authenticate, (req, res) => deleteVideo(req as AuthRequest, res));
 // Streaming del video (auth via header o ?token= per i tag <video>).
 filesRouter.get('/:id/video/stream', authenticateMedia, (req, res) => streamVideo(req as AuthRequest, res));
+// Streaming del PDF (auth via header o ?token= per pdf.js e per l'apertura in scheda).
+filesRouter.get('/:id/pdf/stream', authenticateMedia, (req, res) => streamPdf(req as AuthRequest, res));
 
 export default filesRouter;

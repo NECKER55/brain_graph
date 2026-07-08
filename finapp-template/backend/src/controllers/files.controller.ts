@@ -460,3 +460,84 @@ export async function streamVideo(req: AuthRequest, res: Response): Promise<void
     if (!res.headersSent) res.status(500).json({ error: 'STREAM_FAILED', message: 'Stream failed.' });
   }
 }
+
+// ─── GET /api/files/:id/pdf/stream ────────────────────────────
+// Proxy di streaming del PDF, same-origin e con supporto Range. Come streamVideo,
+// serve sia lo storage locale sia Google Drive dietro lo stesso URL, così il
+// visore PDF integrato (pdf.js) e l'apertura in nuova scheda funzionano
+// indipendentemente da dove è salvato il file. Necessario perché su Drive
+// l'url_pdf è una pagina viewer di Google (non fetchabile same-origin).
+// Query `slot`: 'primary' (inglese, url_pdf_en) | 'secondary' (url_pdf).
+// Se assente, usa il primario se presente, altrimenti il secondario.
+export async function streamPdf(req: AuthRequest, res: Response): Promise<void> {
+  const persona = await getPersona(req.user.sub);
+  if (!persona) {
+    res.status(404).json({ error: 'USER_NOT_FOUND', message: 'User not found.' });
+    return;
+  }
+
+  const file = await prisma.file.findFirst({ where: { id: req.params.id, personaId: persona.id } });
+  if (!file) {
+    res.status(404).json({ error: 'FILE_NOT_FOUND', message: 'File not found.' });
+    return;
+  }
+
+  const slot = typeof req.query.slot === 'string' ? req.query.slot : undefined;
+  const url =
+    slot === 'secondary' ? file.url_pdf :
+    slot === 'primary' ? file.url_pdf_en :
+    (file.url_pdf_en ?? file.url_pdf);
+  if (!url) {
+    res.status(404).json({ error: 'PDF_NOT_FOUND', message: 'PDF not found.' });
+    return;
+  }
+
+  try {
+    if (useDrive()) {
+      const fileId = extractDriveFileId(url);
+      if (!fileId) { res.status(404).json({ error: 'PDF_NOT_FOUND', message: 'PDF not found.' }); return; }
+      const driveRes = await streamDriveFile(fileId, req.headers.range);
+      const h = driveRes.headers as Record<string, string>;
+      res.setHeader('Content-Type', 'application/pdf');
+      if (h['content-length']) res.setHeader('Content-Length', h['content-length']);
+      if (h['content-range']) res.setHeader('Content-Range', h['content-range']);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.status(driveRes.status === 206 ? 206 : 200);
+      driveRes.data.on('error', () => { if (!res.headersSent) res.sendStatus(502); else res.destroy(); });
+      driveRes.data.pipe(res);
+      return;
+    }
+
+    // Storage locale: streaming dal disco con supporto Range.
+    const absPath = resolveLocalPath(url);
+    if (!absPath || !fs.existsSync(absPath)) {
+      res.status(404).json({ error: 'PDF_NOT_FOUND', message: 'PDF not found.' });
+      return;
+    }
+    const total = fs.statSync(absPath).size;
+    const range = req.headers.range;
+    if (range) {
+      const m = /bytes=(\d*)-(\d*)/.exec(range);
+      const start = m && m[1] ? parseInt(m[1], 10) : 0;
+      const end = m && m[2] ? parseInt(m[2], 10) : total - 1;
+      if (start >= total || end >= total) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`);
+        res.end();
+        return;
+      }
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${total}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': end - start + 1,
+        'Content-Type': 'application/pdf',
+      });
+      fs.createReadStream(absPath, { start, end }).pipe(res);
+    } else {
+      res.writeHead(200, { 'Content-Length': total, 'Content-Type': 'application/pdf', 'Accept-Ranges': 'bytes' });
+      fs.createReadStream(absPath).pipe(res);
+    }
+  } catch (error) {
+    console.error('Errore durante lo streaming del PDF:', error);
+    if (!res.headersSent) res.status(500).json({ error: 'STREAM_FAILED', message: 'Stream failed.' });
+  }
+}

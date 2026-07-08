@@ -80,6 +80,22 @@ export function videoStreamUrl(fileId: string): string {
   return `/api/files/${fileId}/video/stream${token ? `?token=${encodeURIComponent(token)}` : ''}`;
 }
 
+/**
+ * URL same-origin per aprire/scaricare il PDF di un documento. Passa dal proxy di
+ * streaming del backend (locale o Drive), col token in query perché sia pdf.js sia
+ * l'apertura in una nuova scheda non possono inviare l'header Authorization.
+ * `slot`: 'primary' (inglese) | 'secondary' (originale). Se assente, il backend
+ * usa il primario se presente, altrimenti il secondario.
+ */
+export function pdfStreamUrl(fileId: string, slot?: 'primary' | 'secondary'): string {
+  const params = new URLSearchParams();
+  if (slot) params.set('slot', slot);
+  const token = getToken();
+  if (token) params.set('token', token);
+  const qs = params.toString();
+  return `/api/files/${fileId}/pdf/stream${qs ? `?${qs}` : ''}`;
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getToken();
   const headers = new Headers(options.headers);

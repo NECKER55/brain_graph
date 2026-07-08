@@ -8,7 +8,7 @@ import { Component, Suspense, useEffect, useMemo, useRef, useState } from 'react
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Text, Billboard, Stars, Line, useGLTF } from '@react-three/drei';
 import * as THREE from 'three';
-import { videoStreamUrl, type CategoryPosition, type Connection, type GraphData, type GraphNode } from './api';
+import { pdfStreamUrl, videoStreamUrl, type CategoryPosition, type Connection, type GraphData, type GraphNode } from './api';
 
 const R = 4500; // sphere radius (very large space)
 // Velocità di base FISSA (unità/sec, NON proporzionale al raggio): così una
@@ -442,7 +442,14 @@ export function Graph3D({ data, categories, connections = [], onSelect, selected
   // Connessioni concettuali doc↔doc: risolvo le posizioni 3D dei due nodi e i
   // metadati (titolo/url) per disegnarle SEMPRE e popolare il pannello al click.
   const nodeInfo = useMemo(
-    () => new Map(data.nodes.map((n) => [n.id, { titolo: n.titolo, url: n.url_pdf_en ?? n.url_pdf }])),
+    () => new Map(data.nodes.map((n) => [n.id, {
+      titolo: n.titolo,
+      // URL same-origin via proxy: pdf.js e l'apertura funzionano sia in locale sia
+      // su Drive. Preferisce il PDF primario (inglese) se presente.
+      url: n.url_pdf_en ? pdfStreamUrl(n.id, 'primary')
+        : n.url_pdf ? pdfStreamUrl(n.id, 'secondary')
+        : null,
+    }])),
     [data.nodes],
   );
   const docEdges = useMemo<DocEdge[]>(() => {

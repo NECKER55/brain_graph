@@ -7,6 +7,7 @@
     "build": "tsc",
     "recategorize": "ts-node-dev --transpile-only src/scripts/recategorize.ts",
     "backfill:sha256": "ts-node-dev --transpile-only src/scripts/backfill-sha256.ts",
+    "migrate:drive": "ts-node-dev --transpile-only src/scripts/migrate-to-drive.ts",
     "start": "node dist/index.js",
     "test": "node --max-old-space-size=4096 ./node_modules/.bin/jest --runInBand"
   },
