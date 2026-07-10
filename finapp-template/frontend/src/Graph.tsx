@@ -27,7 +27,11 @@ export function Graph({ data, categories, onSelect, onDeselect, selectedId, focu
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [tip, setTip] = useState<{ x: number; y: number; node: GraphNode } | null>(null);
   const [poleTip, setPoleTip] = useState<{ x: number; y: number; name: string } | null>(null);
-  const drag = useRef<{ x: number; y: number; tx: number; ty: number; moved: boolean } | null>(null);
+  // Pan attivo: posizione iniziale (per capire se è un tap) + flag "spostato".
+  const drag = useRef<{ sx: number; sy: number; moved: boolean } | null>(null);
+  // Multi-touch: puntatori attivi e stato del pinch (due dita → zoom).
+  const pointers = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinch = useRef<{ dist: number } | null>(null);
   const gestureMoved = useRef(false);
   const didFit = useRef(false);
   const centered = useRef(false);
@@ -157,24 +161,55 @@ export function Graph({ data, categories, onSelect, onDeselect, selectedId, focu
     zoomAt(e.clientX - r.left, e.clientY - r.top, e.deltaY < 0 ? 1.13 : 0.88);
   }
   function onPointerDown(e: React.PointerEvent) {
-    drag.current = { x: e.clientX, y: e.clientY, tx: view.tx, ty: view.ty, moved: false };
-    gestureMoved.current = false;
+    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.current.size >= 2) {
+      // Due dita → pinch: niente pan, memorizza la distanza iniziale.
+      const [a, b] = [...pointers.current.values()];
+      pinch.current = { dist: Math.hypot(a.x - b.x, a.y - b.y) || 1 };
+      drag.current = null;
+    } else {
+      drag.current = { sx: e.clientX, sy: e.clientY, moved: false };
+      gestureMoved.current = false;
+    }
     try { (e.currentTarget as Element).setPointerCapture(e.pointerId); } catch { /* noop */ }
   }
   function onPointerMove(e: React.PointerEvent) {
+    // Delta INCREMENTALE dal punto precedente di QUESTO puntatore: pan fluido e
+    // immune a stati stantii (nessuna baseline che può disallinearsi).
+    const prev = pointers.current.get(e.pointerId);
+    if (prev) pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    // Pinch a due dita: zoom attorno al punto medio.
+    if (pointers.current.size >= 2 && pinch.current) {
+      const [a, b] = [...pointers.current.values()];
+      const dist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+      const factor = dist / pinch.current.dist;
+      pinch.current.dist = dist;
+      gestureMoved.current = true;
+      if (Number.isFinite(factor) && factor > 0) {
+        const r = ref.current!.getBoundingClientRect();
+        zoomAt((a.x + b.x) / 2 - r.left, (a.y + b.y) / 2 - r.top, factor);
+      }
+      return;
+    }
+    // Pan a un dito/mouse: sposta la vista del delta del puntatore.
     const d = drag.current;
-    if (!d) return;
-    if (e.buttons === 0) { drag.current = null; return; }
-    const dx = e.clientX - d.x;
-    const dy = e.clientY - d.y;
-    if (Math.abs(dx) + Math.abs(dy) > 3) { d.moved = true; gestureMoved.current = true; }
-    const ntx = d.tx + dx;
-    const nty = d.ty + dy;
-    setView((v) => clampView({ ...v, tx: ntx, ty: nty }));
+    if (!d || !prev) return;
+    const dx = e.clientX - prev.x;
+    const dy = e.clientY - prev.y;
+    if (!d.moved && Math.abs(e.clientX - d.sx) + Math.abs(e.clientY - d.sy) > 3) { d.moved = true; gestureMoved.current = true; }
+    if (dx || dy) setView((v) => clampView({ ...v, tx: v.tx + dx, ty: v.ty + dy }));
+  }
+  // Fine di un puntatore (up/cancel/capture persa): ripulisce lo stato.
+  function endPointer(e: React.PointerEvent) {
+    pointers.current.delete(e.pointerId);
+    if (pointers.current.size < 2) pinch.current = null;
+    if (pointers.current.size === 0) drag.current = null;
+    // Se resta un solo dito dopo un pinch, riabilita il pan da quel dito.
+    else if (pointers.current.size === 1 && !drag.current) drag.current = { sx: e.clientX, sy: e.clientY, moved: true };
   }
   function onPointerUp(e: React.PointerEvent) {
     try { (e.currentTarget as Element).releasePointerCapture(e.pointerId); } catch { /* noop */ }
-    drag.current = null;
+    endPointer(e);
   }
 
   function focusOnNode(n: GraphNode) {
@@ -219,6 +254,9 @@ export function Graph({ data, categories, onSelect, onDeselect, selectedId, focu
   const poleOpacity = clamp(mapRange(ratio, 1.4, 3, 0, 0.5), 0, 0.5);
   const showCatLabels = ratio > 4;
   const showNodeLabels = ratio > 2.2;
+  // Scala delle etichette: da lontano (ratio basso) le scritte rimpiccioliscono
+  // così non restano enormi e non si sovrappongono; da vicino tornano a piena size.
+  const labelScale = clamp(mapRange(ratio, 1, 3.5, 0.5, 1), 0.5, 1);
 
   const iz = 1 / view.zoom; // counter-scale → constant on-screen sizes
   const transform = `translate(${cx + view.tx}px, ${cy + view.ty}px) scale(${view.zoom})`;
@@ -238,7 +276,7 @@ export function Graph({ data, categories, onSelect, onDeselect, selectedId, focu
         touchAction: 'none',
         cursor: drag.current?.moved ? 'grabbing' : 'grab',
         zIndex: 1,
-        backgroundImage: 'linear-gradient(rgba(6,8,20,0.62), rgba(6,8,20,0.62)), url(/sfondo_notes.jpg)',
+        backgroundImage: `linear-gradient(rgba(6,8,20,0.62), rgba(6,8,20,0.62)), url(${import.meta.env.BASE_URL}sfondo_notes.jpg)`,
         backgroundSize: 'cover',
         backgroundPosition: 'center',
         backgroundRepeat: 'no-repeat',
@@ -248,7 +286,8 @@ export function Graph({ data, categories, onSelect, onDeselect, selectedId, focu
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
-      onPointerLeave={() => { drag.current = null; setTip(null); }}
+      onLostPointerCapture={endPointer}
+      onPointerLeave={() => setTip(null)}
       onClick={onBackground}
     >
       <svg width={size.w} height={size.h} className="block">
@@ -282,7 +321,7 @@ export function Graph({ data, categories, onSelect, onDeselect, selectedId, focu
 
           {/* Category labels (fine detail) — wrapped on multiple lines */}
           {showCatLabels && categories.map((c) => (
-            <text key={c.name} x={px(c.x)} y={px(c.y) - POLE * 2.4 * iz} fontSize={CLABEL * iz} fill={color(c.continent, 82)} textAnchor="middle" className="cat-label">
+            <text key={c.name} x={px(c.x)} y={px(c.y) - POLE * 2.4 * iz} fontSize={CLABEL * iz * labelScale} fill={color(c.continent, 82)} textAnchor="middle" className="cat-label">
               {tspans(stripParens(c.name), px(c.x), 18)}
             </text>
           ))}
@@ -292,7 +331,7 @@ export function Graph({ data, categories, onSelect, onDeselect, selectedId, focu
             <g key={i}>
               <path className="gravity" d={curve(g.from, g.to)} fill="none" stroke={color(g.continent, 80)}
                 strokeWidth={2 + g.w * 5} vectorEffect="non-scaling-stroke" style={{ opacity: 0.85 }} />
-              <text x={g.to.x} y={g.to.y - POLE * 2.4 * iz} fontSize={CLABEL * 1.2 * iz} fontWeight={700} fill={color(g.continent, 88)} textAnchor="middle" className="macro-label">
+              <text x={g.to.x} y={g.to.y - POLE * 2.4 * iz} fontSize={CLABEL * 1.2 * iz * labelScale} fontWeight={700} fill={color(g.continent, 88)} textAnchor="middle" className="macro-label">
                 {tspans(`${stripParens(g.name)} (${Math.round(g.w * 100)}%)`, g.to.x, 18)}
               </text>
             </g>
@@ -300,7 +339,7 @@ export function Graph({ data, categories, onSelect, onDeselect, selectedId, focu
 
           {/* Continent labels (neutral text) — wrapped + spaced */}
           {macro.map((m) => (
-            <text key={m.continent} x={m.lx} y={m.ly} fontSize={CONTLABEL * iz} fontWeight={700} fill="#cbc3d7"
+            <text key={m.continent} x={m.lx} y={m.ly} fontSize={CONTLABEL * iz * labelScale} fontWeight={700} fill="#cbc3d7"
               textAnchor={m.anchor} className="macro-label" style={{ opacity: contLabelOpacity }}>
               {tspans(m.continent.replace(/^CONTINENT[EI]?\s*#?\s*\d+\s*:\s*/i, '').trim(), m.lx, 14)}
             </text>
@@ -331,7 +370,7 @@ export function Graph({ data, categories, onSelect, onDeselect, selectedId, focu
                   <circle r={r} fill={col} stroke="#fff" strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
                   <circle r={r * 0.4} fill="#fff" opacity={0.92} />
                   {(isActive || showNodeLabels || q) && (
-                    <text x={r + 6 * iz} y={4 * iz} fontSize={NLABEL * iz} fill="#eef" className="node-label">
+                    <text x={r + 6 * iz} y={4 * iz} fontSize={NLABEL * iz * labelScale} fill="#eef" className="node-label">
                       {n.titolo}
                     </text>
                   )}

@@ -11,6 +11,9 @@ import cookieParser from 'cookie-parser';
 import authRouter from './routes/auth.routes';
 import filesRouter from './routes/files.routes';
 import graphRouter from './routes/graph.routes';
+import { authenticate } from './middleware/auth';
+import { exportViewer } from './controllers/export.controller';
+import { AuthRequest } from './types';
 import { UPLOADS_DIR } from './services/storage';
 
 const app = express();
@@ -30,5 +33,7 @@ app.get('/', (_req, res) => res.send('FinApp template backend (grafo)'));
 app.use('/api/auth', authRouter);
 app.use('/api/files', filesRouter);
 app.use('/api/graph', graphRouter);
+// Export del viewer statico (zip pronto per Netlify). Solo il proprietario autenticato.
+app.get('/api/export', authenticate, (req, res) => exportViewer(req as AuthRequest, res));
 
 app.listen(port, () => console.log(`Server running on http://localhost:${port}`));

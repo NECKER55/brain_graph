@@ -146,7 +146,9 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
   const [dragOver, setDragOver] = useState(false);
   const [listOpen, setListOpen] = useState(false);
   const [mode3d, setMode3d] = useState(true); // vista 3D come schermata principale; 2D secondaria
+  const [showConnections, setShowConnections] = useState(false); // connessioni nascoste finché non le si mostra
   const [error, setError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
   const videoTargetId = useRef<string | null>(null);
@@ -177,6 +179,7 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
     try {
       const res = await api.rebuildConnections(replace);
       setConnections(res.connections);
+      setShowConnections(true); // mostra subito il risultato (con l'animazione a ponte)
       if (!mode3d) setMode3d(true); // le connessioni si vedono nella vista 3D
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Error while linking notes');
@@ -212,6 +215,27 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
       setError(err instanceof Error ? err.message : 'Error while deleting connections');
     } finally {
       setLinking(false);
+    }
+  }
+
+  // Scarica lo zip del viewer statico (app + data.json + media) pronto per Netlify.
+  async function handleExportViewer() {
+    setExporting(true);
+    setError(null);
+    try {
+      const blob = await api.exportViewer();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'grafo-viewer.zip';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Error while exporting the viewer');
+    } finally {
+      setExporting(false);
     }
   }
 
@@ -422,6 +446,9 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
             <button type="button" title={mode3d ? '2D map' : '3D sphere'} className={`${iconBtn} ${mode3d ? 'text-primary' : ''}`} onClick={() => setMode3d((v) => !v)}>
               <span className="material-symbols-outlined">{mode3d ? 'map' : 'deployed_code'}</span>
             </button>
+            <button type="button" title="Export public viewer (zip for Netlify)" disabled={exporting} className={`${iconBtn} ${exporting ? 'text-primary animate-pulse' : ''} disabled:opacity-40`} onClick={handleExportViewer}>
+              <span className="material-symbols-outlined">{exporting ? 'hourglass_top' : 'ios_share'}</span>
+            </button>
             <button type="button" onClick={() => inputRef.current?.click()}
               className="flex items-center gap-2 bg-primary text-on-primary font-semibold rounded-full px-4 py-2 hover:opacity-90 active:scale-95 transition shadow-lg shadow-primary/20">
               <span className="material-symbols-outlined text-[20px]">upload_file</span>
@@ -515,6 +542,8 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
                   data={graph}
                   categories={categories}
                   connections={connections}
+                  showConnections={showConnections}
+                  onToggleConnections={() => setShowConnections((v) => !v)}
                   onSelect={setSelected}
                   selectedId={selected?.id}
                   onOpenPdf={(url, titolo, highlight) => setPdfView({ url, titolo, highlight })}

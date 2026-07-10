@@ -69,7 +69,8 @@ export async function getConnections(req: AuthRequest, res: Response): Promise<v
     where: { personaId },
     select: {
       id: true, fileAId: true, fileBId: true,
-      concept: true, explanation: true, snippetA: true, snippetB: true, strength: true,
+      // `kind` → colore della linea per tipo (legenda). Coerente con rebuild/export.
+      concept: true, kind: true, explanation: true, snippetA: true, snippetB: true, strength: true,
     },
     orderBy: { strength: 'desc' },
   });
@@ -208,7 +209,8 @@ export async function deleteConnections(req: AuthRequest, res: Response): Promis
     where: { personaId },
     select: {
       id: true, fileAId: true, fileBId: true,
-      concept: true, explanation: true, snippetA: true, snippetB: true, strength: true,
+      // `kind` → colore della linea per tipo (legenda). Coerente con rebuild/export.
+      concept: true, kind: true, explanation: true, snippetA: true, snippetB: true, strength: true,
     },
     orderBy: { strength: 'desc' },
   });

@@ -53,6 +53,22 @@ export interface FileItem {
   createdAt: string;
 }
 
+// Nomi dei file media di un documento dentro la cartella `media/` del viewer statico.
+export interface MediaEntry {
+  pdf?: string;   // PDF secondario (originale)
+  pdfen?: string; // PDF primario (inglese)
+  video?: string;
+}
+export type MediaManifest = Record<string, MediaEntry>;
+
+// Contenuto di data.json consumato dal viewer statico pubblico.
+export interface ViewerData {
+  nodes: GraphNode[];
+  categories: CategoryPosition[];
+  connections: Connection[];
+  media: MediaManifest;
+}
+
 // Errore API che porta con sé il codice (es. 'DUPLICATE') per gestirlo nella UI.
 export class ApiError extends Error {
   code?: string;
@@ -70,24 +86,49 @@ export function setToken(token: string | null): void {
   else localStorage.removeItem(TOKEN_KEY);
 }
 
+// ─── Modalità viewer statico ──────────────────────────────────
+// Il viewer pubblico non ha backend: i media sono file dentro `media/` accanto a
+// data.json. Quando il manifest è impostato (enableViewerMode), le funzioni URL
+// qui sotto puntano a `./media/<file>` invece che ai proxy /api/... con token.
+let viewerManifest: MediaManifest | null = null;
+
+/** Attiva la modalità viewer: le URL dei media diventano relative a `./media/`. */
+export function enableViewerMode(manifest: MediaManifest): void {
+  viewerManifest = manifest;
+}
+
 /**
- * URL same-origin per riprodurre il video di un documento. Passa attraverso il
- * proxy di streaming del backend (locale o Drive), col token in query perché i
- * tag <video> non possono inviare l'header Authorization.
+ * URL same-origin per riprodurre il video di un documento. Nell'app principale
+ * passa dal proxy di streaming del backend (locale o Drive), col token in query
+ * perché i tag <video> non possono inviare l'header Authorization. Nel viewer
+ * statico punta al file bundlato in `./media/`.
  */
 export function videoStreamUrl(fileId: string): string {
+  if (viewerManifest) {
+    const name = viewerManifest[fileId]?.video;
+    return name ? `./media/${name}` : '';
+  }
   const token = getToken();
   return `/api/files/${fileId}/video/stream${token ? `?token=${encodeURIComponent(token)}` : ''}`;
 }
 
 /**
- * URL same-origin per aprire/scaricare il PDF di un documento. Passa dal proxy di
- * streaming del backend (locale o Drive), col token in query perché sia pdf.js sia
- * l'apertura in una nuova scheda non possono inviare l'header Authorization.
- * `slot`: 'primary' (inglese) | 'secondary' (originale). Se assente, il backend
- * usa il primario se presente, altrimenti il secondario.
+ * URL same-origin per aprire/scaricare il PDF di un documento. Nell'app principale
+ * passa dal proxy di streaming del backend (locale o Drive), col token in query
+ * perché sia pdf.js sia l'apertura in scheda non possono inviare l'Authorization.
+ * Nel viewer statico punta al file bundlato in `./media/`.
+ * `slot`: 'primary' (inglese) | 'secondary' (originale). Se assente, usa il primario
+ * se presente, altrimenti il secondario.
  */
 export function pdfStreamUrl(fileId: string, slot?: 'primary' | 'secondary'): string {
+  if (viewerManifest) {
+    const entry = viewerManifest[fileId];
+    const name =
+      slot === 'secondary' ? entry?.pdf :
+      slot === 'primary' ? entry?.pdfen :
+      (entry?.pdfen ?? entry?.pdf);
+    return name ? `./media/${name}` : '';
+  }
   const params = new URLSearchParams();
   if (slot) params.set('slot', slot);
   const token = getToken();
@@ -175,5 +216,18 @@ export const api = {
   },
   deleteVideo(id: string) {
     return request<{ message: string }>(`/files/${id}/video`, { method: 'DELETE' });
+  },
+  // Scarica lo zip del viewer statico (app + data.json + media/) pronto per Netlify.
+  async exportViewer(): Promise<Blob> {
+    const token = getToken();
+    const res = await fetch('/api/export', {
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      throw new ApiError((data && (data.message || data.error)) || `Error ${res.status}`, data?.error);
+    }
+    return res.blob();
   },
 };

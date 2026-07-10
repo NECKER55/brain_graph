@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:viewer": "tsc && vite build --config vite.viewer.config.ts",
     "preview": "vite preview"
   },
   "dependencies": {

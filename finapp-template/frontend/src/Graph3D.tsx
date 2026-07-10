@@ -10,7 +10,10 @@ import { Text, Billboard, Stars, Line, useGLTF } from '@react-three/drei';
 import * as THREE from 'three';
 import { pdfStreamUrl, videoStreamUrl, type CategoryPosition, type Connection, type GraphData, type GraphNode } from './api';
 
-const R = 4500; // sphere radius (very large space)
+const R = 9000; // sphere radius (raddoppiato: sfera e distanze fra i nodi ×2).
+// I pallini (PDF_DOT/CAT_DOT) restano in unità assolute, così i nodi risultano il
+// doppio più distanziati senza rimpicciolire. Le posizioni sono normalizzate (sfera
+// unitaria) e scalate qui per R: i nuovi PDF si collocano da soli col nuovo R.
 // Velocità di base FISSA (unità/sec, NON proporzionale al raggio): così una
 // sfera più grande richiede davvero più tempo da attraversare → ci si sente
 // piccoli. SHIFT accelera; la rotellina regola un moltiplicatore di velocità.
@@ -21,8 +24,11 @@ const SPEED_MAX = 16;
 const CAT_DOT = 16; // raggio dei pallini delle sotto-categorie (opachi, sobri)
 const PDF_DOT = 58; // raggio dei pallini dei PDF (×2: più grandi e luminosi)
 const PDF_COLOR = new THREE.Color('#2b7bff'); // PDF dots are blue
-const DOC_FONT = R * 0.006; // dimensione etichetta titolo PDF
-const PDF_MODEL_URL = '/models/decoration-sfera/source/untitled.glb'; // modello 3D Sketchfab usato al posto del pallino azzurro
+const DOC_FONT = PDF_DOT * 0.47; // etichetta titolo PDF, legata al pallino (non a R)
+// così resta proporzionata al nodo anche con la sfera raddoppiata.
+// BASE_URL così il path funziona sia all'root del sito (app principale) sia sotto una
+// sottocartella (viewer statico deployato in /grafo/): niente 404 sul modello.
+const PDF_MODEL_URL = `${import.meta.env.BASE_URL}models/decoration-sfera/source/untitled.glb`; // modello 3D Sketchfab usato al posto del pallino azzurro
 
 // Sfera "classica" di fallback: identica all'aspetto storico dei nodi PDF.
 // Usata mentre il modello carica o se il file .glb non è disponibile.
@@ -264,6 +270,11 @@ interface Props {
   data: GraphData;
   categories: CategoryPosition[];
   connections?: Connection[];
+  // Mostra/nasconde le connessioni doc↔doc. Quando passa a true, appaiono con
+  // un'animazione "a ponte" una alla volta; a false si ritirano. Default true (viewer).
+  showConnections?: boolean;
+  // Callback del pulsante toggle (mostrato nel pannello in-scena, come la legenda).
+  onToggleConnections?: () => void;
   onSelect: (node: GraphNode) => void;
   selectedId?: string | null;
   // Apre il PDF di un documento evidenziando la frase della connessione.
@@ -316,11 +327,23 @@ function cleanContinent(name: string): string {
   return name.replace(/^CONTINENT[EI]?\s*#?\s*\d+\s*:\s*/i, '').trim();
 }
 const LINK_COLOR = '#9aa0c4'; // Obsidian-style: thin, neutral, subtle
+// Spessore delle connessioni in UNITÀ DEL MONDO (prop `worldUnits` di <Line>): così
+// hanno una dimensione fisica costante e rimpiccioliscono con la distanza in
+// prospettiva, invece di restare larghe in pixel quando la camera è lontana.
+// LW converte i vecchi valori "in pixel" in unità mondo; alza/abbassa per regolare.
+const LW = 5;
+// Dispositivo touch (mobile): mostra i suggerimenti dei gesti invece di mouse/tastiera.
+const IS_TOUCH = typeof window !== 'undefined' && !!window.matchMedia?.('(pointer: coarse)').matches;
+// Animazione di comparsa delle connessioni: ognuna si "costruisce" come un ponte
+// dal PDF A al PDF B, scaglionate una dopo l'altra.
+const CONN_REVEAL_STAGGER = 0.1; // secondi di ritardo tra una connessione e la successiva
+const CONN_HIDE_MS = 3600;       // finestra per animare il RITIRO prima di smontare
 
-export function Graph3D({ data, categories, connections = [], onSelect, selectedId, onOpenPdf }: Props) {
+export function Graph3D({ data, categories, connections = [], showConnections = true, onToggleConnections, onSelect, selectedId, onOpenPdf }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const [tip, setTip] = useState<Tip | null>(null);
-  const [legendOpen, setLegendOpen] = useState(true);
+  // Legenda richiudibile: chiusa di default su mobile per non invadere lo schermo.
+  const [legendOpen, setLegendOpen] = useState(!IS_TOUCH);
   const [hoveredDoc, setHoveredDoc] = useState<string | null>(null);
   const [hoveredLink, setHoveredLink] = useState<string | null>(null);
   const [hoveredEdge, setHoveredEdge] = useState<string | null>(null);
@@ -334,6 +357,18 @@ export function Graph3D({ data, categories, connections = [], onSelect, selected
   const [pinnedPair, setPinnedPair] = useState<string | null>(null);
   // Click fuori dalle linee (sfondo o un nodo) → chiude il fascio fissato.
   function closePinned() { setPinnedPair(null); setOpenEdge(null); }
+  // Nascondendo le connessioni, chiude eventuali pannelli/hover aperti.
+  useEffect(() => {
+    if (!showConnections) { setOpenEdge(null); setPinnedPair(null); setHoveredEdge(null); }
+  }, [showConnections]);
+  // Le connessioni restano MONTATE finché l'animazione (comparsa o ritiro) non è
+  // finita: così il ritiro si vede prima di rimuoverle dalla scena.
+  const [connMounted, setConnMounted] = useState(showConnections);
+  useEffect(() => {
+    if (showConnections) { setConnMounted(true); return; }
+    const t = setTimeout(() => setConnMounted(false), CONN_HIDE_MS);
+    return () => clearTimeout(t);
+  }, [showConnections]);
   const speedMult = useRef(1);
   const [speedLabel, setSpeedLabel] = useState(1);
 
@@ -384,7 +419,8 @@ export function Graph3D({ data, categories, connections = [], onSelect, selected
   // così resta chiaro a quale area appartengono. Vale per tutti i PDF, attuali e
   // nuovi, perché le posizioni sono calcolate qui in tempo reale.
   const nodes3 = useMemo(() => {
-    const MIN_SEP = PDF_DOT * 10; // distanza minima tra pallini (evita overlap video)
+    const MIN_SEP = PDF_DOT * 20; // separazione minima raddoppiata (coerente con R×2):
+    // anche i nodi "a grappolo" (categorie simili) restano il doppio più distanti.
     const MAX_DRIFT = MIN_SEP * 1.8; // quanto un PDF può allontanarsi dalla base
     const maxLen = R * 0.97;
 
@@ -531,15 +567,16 @@ export function Graph3D({ data, categories, connections = [], onSelect, selected
       className="absolute inset-0 w-full h-full"
       style={{
         zIndex: 1,
-        backgroundImage: 'linear-gradient(rgba(6,8,20,0.62), rgba(6,8,20,0.62)), url(/sfondo_notes.jpg)',
+        backgroundImage: `linear-gradient(rgba(6,8,20,0.62), rgba(6,8,20,0.62)), url(${import.meta.env.BASE_URL}sfondo_notes.jpg)`,
         backgroundSize: 'cover',
         backgroundPosition: 'center',
         backgroundRepeat: 'no-repeat',
       }}
       onWheel={onWheelSpeed}
     >
-      <Canvas gl={{ alpha: true }} camera={{ position: [0, 0, 1], fov: 75, near: 0.1, far: R * 4 }} onPointerMissed={() => closePinned()}>
-        <fog attach="fog" args={['#000000', R * 0.7, R * 2.6]} />
+      {/* La camera parte FUORI dal contenitore (z = 2·R) e guarda verso il centro. */}
+      <Canvas gl={{ alpha: true }} camera={{ position: [0, 0, R * 2], fov: 75, near: 0.1, far: R * 6 }} onPointerMissed={() => closePinned()}>
+        <fog attach="fog" args={['#000000', R * 1.5, R * 5]} />
         <ambientLight intensity={0.75} />
         <pointLight position={[0, 0, 0]} intensity={1.3} distance={R * 3} />
         <Stars radius={R * 8} depth={80} count={4000} factor={6} saturation={0} fade />
@@ -601,7 +638,12 @@ export function Graph3D({ data, categories, connections = [], onSelect, selected
             più connessioni si mostra come un solo "fascio" (DocBundle) con il
             conteggio; passandoci sopra si apre a ventaglio nelle singole
             connessioni (hover per i dettagli, click per le frasi). */}
-        {edgeGroups.map(([pairKey, edges]) => {
+        {connMounted && edgeGroups.map(([pairKey, edges], edgeIndex) => {
+          // Ritardo di comparsa scaglionato: le connessioni si "costruiscono" una
+          // alla volta (effetto ponte). Lo stagger si comprime se sono tante, così
+          // la sequenza totale resta di pochi secondi.
+          const stagger = Math.min(CONN_REVEAL_STAGGER, 2.5 / Math.max(1, edgeGroups.length));
+          const revealDelay = edgeIndex * stagger;
           // Coppia con una sola connessione: arco singolo, come sempre.
           if (edges.length === 1) {
             const e = edges[0];
@@ -612,6 +654,8 @@ export function Graph3D({ data, categories, connections = [], onSelect, selected
                 to={e.to}
                 arcIndex={0}
                 arcCount={1}
+                revealDelay={revealDelay}
+                show={showConnections}
                 color={colorByKind(e.conn.kind)}
                 strength={e.conn.strength}
                 highlighted={hoveredEdge === e.conn.id || openEdge?.conn.id === e.conn.id}
@@ -629,6 +673,8 @@ export function Graph3D({ data, categories, connections = [], onSelect, selected
             <Bundle
               key={pairKey}
               edges={edges}
+              revealDelay={revealDelay}
+              show={showConnections}
               pinned={pinnedPair === pairKey}
               highlightedId={hoveredEdge}
               openId={openEdge?.conn.id ?? null}
@@ -705,34 +751,55 @@ export function Graph3D({ data, categories, connections = [], onSelect, selected
         </div>
       )}
 
-      {/* Legend: explains the RULE behind the colours (not a fixed colour→meaning
-          map, which would break if the palette/criterion changes). */}
-      {connections.length > 0 && (
-        <div className="glass-panel stellar-border" style={{ position: 'absolute', left: 16, top: 16, width: 240, display: 'flex', flexDirection: 'column', borderRadius: 14, zIndex: 25, color: '#e8ecff', overflow: 'hidden' }}>
-          <button
-            type="button"
-            onClick={() => setLegendOpen((o) => !o)}
-            style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '10px 12px', background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer', textAlign: 'left' }}
-          >
-            <span className="text-label-sm uppercase tracking-widest" style={{ color: DOC_LINK_COLOR, fontSize: 11 }}>
-              Connection colours
-            </span>
-            <span className="material-symbols-outlined" style={{ fontSize: 18 }}>{legendOpen ? 'expand_less' : 'expand_more'}</span>
-          </button>
-          {legendOpen && (
-            <div style={{ padding: '0 12px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div style={{ fontSize: 11.5, color: '#cbc3d7', lineHeight: 1.35 }}>
-                A line's colour shows <strong style={{ color: '#e8ecff' }}>how</strong> the two notes are related (hover a line for the concept):
-              </div>
-              {CONNECTION_KINDS.map((k) => (
-                <div key={k.key} style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12 }}>
-                  <span style={{ width: 12, height: 12, borderRadius: 3, background: k.color, flexShrink: 0, marginTop: 2, boxShadow: `0 0 6px ${k.color}` }} />
-                  <span style={{ lineHeight: 1.3 }}>
-                    <span style={{ color: '#e8ecff', fontWeight: 600 }}>{k.label}</span>
-                    <span style={{ color: '#a8aec8' }}> — {k.desc}</span>
-                  </span>
+      {/* Pannello connessioni: pulsante Mostra/Nascondi (stile "legenda") + la
+          legenda dei colori, che appare con animazione SOLO quando sono visibili.
+          Compare quando esistono connessioni (così il toggle è sempre a portata). */}
+      {connections.length > 0 && (showConnections || onToggleConnections) && (
+        <div className="glass-panel stellar-border" style={{ position: 'absolute', left: 16, top: 16, width: IS_TOUCH ? 186 : 240, display: 'flex', flexDirection: 'column', borderRadius: 14, zIndex: 25, color: '#e8ecff', overflow: 'hidden' }}>
+          {onToggleConnections && (
+            <button
+              type="button"
+              onClick={onToggleConnections}
+              title={showConnections ? 'Hide connections' : 'Show connections'}
+              style={{ display: 'flex', alignItems: 'center', gap: 8, padding: IS_TOUCH ? '8px 10px' : '10px 12px', width: '100%', background: showConnections ? 'rgba(208,188,255,0.14)' : 'transparent', border: 'none', color: 'inherit', cursor: 'pointer', textAlign: 'left' }}
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: 20, color: showConnections ? '#d0bcff' : '#a8aec8' }}>{showConnections ? 'hub' : 'polyline'}</span>
+              <span style={{ flex: 1, fontWeight: 600, fontSize: 13 }}>Connections</span>
+              <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.04em', padding: '2px 8px', borderRadius: 999, background: showConnections ? '#d0bcff' : 'rgba(255,255,255,0.12)', color: showConnections ? '#3c0091' : '#cbc3d7' }}>
+                {showConnections ? 'ON' : 'OFF'}
+              </span>
+            </button>
+          )}
+          {showConnections && (
+            <div className="anim-fadeUp" style={{ borderTop: onToggleConnections ? '1px solid rgba(255,255,255,0.08)' : 'none' }}>
+              {/* Header legenda: tap per aprire/chiudere (compatta, non invadente). */}
+              <button
+                type="button"
+                onClick={() => setLegendOpen((o) => !o)}
+                title={legendOpen ? 'Hide legend' : 'Show legend'}
+                style={{ display: 'flex', alignItems: 'center', gap: 8, padding: IS_TOUCH ? '8px 10px' : '9px 12px', width: '100%', background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer', textAlign: 'left' }}
+              >
+                <span className="text-label-sm uppercase tracking-widest" style={{ color: DOC_LINK_COLOR, fontSize: 11, flex: 1 }}>Connection colours</span>
+                <span className="material-symbols-outlined" style={{ fontSize: 18 }}>{legendOpen ? 'expand_less' : 'expand_more'}</span>
+              </button>
+              {legendOpen && (
+                <div style={{ padding: IS_TOUCH ? '0 10px 10px' : '0 12px 12px', display: 'flex', flexDirection: 'column', gap: IS_TOUCH ? 6 : 8 }}>
+                  {!IS_TOUCH && (
+                    <div style={{ fontSize: 11.5, color: '#cbc3d7', lineHeight: 1.35 }}>
+                      A line's colour shows <strong style={{ color: '#e8ecff' }}>how</strong> the two notes are related (hover a line for the concept):
+                    </div>
+                  )}
+                  {CONNECTION_KINDS.map((k) => (
+                    <div key={k.key} style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: IS_TOUCH ? 11.5 : 12 }}>
+                      <span style={{ width: 11, height: 11, borderRadius: 3, background: k.color, flexShrink: 0, marginTop: 2, boxShadow: `0 0 6px ${k.color}` }} />
+                      <span style={{ lineHeight: 1.3 }}>
+                        <span style={{ color: '#e8ecff', fontWeight: 600 }}>{k.label}</span>
+                        {!IS_TOUCH && <span style={{ color: '#a8aec8' }}> — {k.desc}</span>}
+                      </span>
+                    </div>
+                  ))}
                 </div>
-              ))}
+              )}
             </div>
           )}
         </div>
@@ -741,13 +808,25 @@ export function Graph3D({ data, categories, connections = [], onSelect, selected
       {/* Controls hint */}
       <div className="glass-panel stellar-border" style={{ position: 'absolute', left: 16, bottom: 16, padding: '10px 14px', borderRadius: 12, fontSize: 12, zIndex: 20, color: '#cbc3d7' }}>
         {selectedId ? (
-          <>
-            <strong className="text-primary">Focus on document</strong> · <strong className="text-primary">Hold middle/right mouse</strong> + drag to orbit · <strong className="text-primary">Wheel</strong> zoom · close the panel to free roam
-          </>
+          IS_TOUCH ? (
+            <>
+              <strong className="text-primary">One finger</strong> orbit · <strong className="text-primary">Pinch</strong> to zoom · close the panel to go back
+            </>
+          ) : (
+            <>
+              <strong className="text-primary">Focus on document</strong> · <strong className="text-primary">Hold middle/right mouse</strong> + drag to orbit · <strong className="text-primary">Wheel</strong> zoom · close the panel to free roam
+            </>
+          )
         ) : (
-          <>
-            <strong className="text-primary">WASD</strong> move · <strong className="text-primary">Hold middle/right mouse</strong> + drag to look · <strong className="text-primary">Space/C</strong> up/down · <strong className="text-primary">Shift</strong> sprint · <strong className="text-primary">Wheel</strong> speed (×{speedLabel.toFixed(1)}) · <strong className="text-primary">Hover</strong> for details · <strong className="text-primary">Click</strong> to open
-          </>
+          IS_TOUCH ? (
+            <>
+              <strong className="text-primary">One finger</strong> rotate · <strong className="text-primary">Pinch</strong> to zoom · <strong className="text-primary">Tap</strong> a node to open
+            </>
+          ) : (
+            <>
+              <strong className="text-primary">WASD</strong> move · <strong className="text-primary">Hold middle/right mouse</strong> + drag to look · <strong className="text-primary">Space/C</strong> up/down · <strong className="text-primary">Shift</strong> sprint · <strong className="text-primary">Wheel</strong> speed (×{speedLabel.toFixed(1)}) · <strong className="text-primary">Hover</strong> for details · <strong className="text-primary">Click</strong> to open
+            </>
+          )
         )}
       </div>
     </div>
@@ -769,9 +848,15 @@ function CameraController({ speedRef, target, targetKey }: {
 }) {
   const { camera, gl } = useThree();
   const keys = useRef<Record<string, boolean>>({});
-  const mode = useRef<'free' | 'flying' | 'orbit'>('free');
+  const mode = useRef<'free' | 'flying' | 'orbit' | 'toFree'>('free');
   const euler = useRef(new THREE.Euler(0, 0, 0, 'YXZ'));
   const orbit = useRef({ radius: 0, theta: 0, phi: Math.PI / 2 });
+  // Mobile/touch: in FREE mode si orbita attorno al CENTRO del grafo (origine)
+  // invece del fly WASD (che su touch non ha senso). freeOrbit tiene raggio/angoli
+  // di questa orbita; usingTouch si attiva al primo tocco.
+  const freeOrbit = useRef({ radius: R * 2, theta: 0, phi: Math.PI / 2, target: new THREE.Vector3() });
+  const usingTouch = useRef(false);
+  const touch = useRef<{ x: number; y: number; dist: number; moved: boolean } | null>(null);
   const flight = useRef({
     t: 0, dur: 1.2,
     fromPos: new THREE.Vector3(), toPos: new THREE.Vector3(),
@@ -843,6 +928,70 @@ function CameraController({ speedRef, target, targetKey }: {
     };
   }, [camera, gl]);
 
+  // ─── Touch (mobile) ───────────────────────────────────────────
+  // 1 dito = ruota (orbita attorno al grafo in FREE, attorno al nodo in FOCUS);
+  // 2 dita = pinch per lo zoom; il TAP (senza trascinamento) resta un click sul
+  // nodo (non facciamo preventDefault se il dito non si è mosso).
+  useEffect(() => {
+    // freeOrbit parte dalla posizione iniziale della camera (fuori dalla sfera).
+    const s0 = new THREE.Spherical().setFromVector3(camera.position.clone().sub(freeOrbit.current.target));
+    freeOrbit.current.radius = s0.radius;
+    freeOrbit.current.theta = s0.theta;
+    freeOrbit.current.phi = Math.max(0.06, Math.min(Math.PI - 0.06, s0.phi));
+
+    const el = gl.domElement;
+    el.style.touchAction = 'none'; // niente scroll/zoom del browser sul canvas
+    const dist2 = (t: TouchList) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+    const begin = (e: TouchEvent) => {
+      usingTouch.current = true;
+      if (e.touches.length >= 2) {
+        touch.current = { x: (e.touches[0].clientX + e.touches[1].clientX) / 2, y: (e.touches[0].clientY + e.touches[1].clientY) / 2, dist: dist2(e.touches), moved: false };
+      } else if (e.touches.length === 1) {
+        touch.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, dist: 0, moved: false };
+      }
+    };
+    const move = (e: TouchEvent) => {
+      if (!touch.current) return;
+      // Durante le transizioni animate non intercettare i gesti (niente scatti).
+      if (mode.current === 'flying' || mode.current === 'toFree') { e.preventDefault(); return; }
+      if (e.touches.length >= 2) {
+        e.preventDefault();
+        const d = dist2(e.touches);
+        const f = touch.current.dist > 0 ? touch.current.dist / d : 1; // allarga = avvicina
+        touch.current.dist = d;
+        if (mode.current === 'orbit') {
+          orbit.current.radius = Math.max(PDF_DOT * 2.2, Math.min(R * 0.6, orbit.current.radius * f));
+        } else {
+          freeOrbit.current.radius = Math.max(PDF_DOT * 4, Math.min(R * 3, freeOrbit.current.radius * f));
+        }
+      } else if (e.touches.length === 1) {
+        const dx = e.touches[0].clientX - touch.current.x;
+        const dy = e.touches[0].clientY - touch.current.y;
+        touch.current.x = e.touches[0].clientX;
+        touch.current.y = e.touches[0].clientY;
+        if (!touch.current.moved && Math.abs(dx) + Math.abs(dy) < 3) return; // resta un tap
+        touch.current.moved = true;
+        e.preventDefault();
+        const orb = mode.current === 'orbit' ? orbit.current : freeOrbit.current;
+        orb.theta -= dx * 0.005;
+        orb.phi -= dy * 0.005;
+        const eps = 0.06;
+        orb.phi = Math.max(eps, Math.min(Math.PI - eps, orb.phi));
+      }
+    };
+    const end = (e: TouchEvent) => { if (e.touches.length === 0) touch.current = null; else begin(e); };
+    el.addEventListener('touchstart', begin, { passive: false });
+    el.addEventListener('touchmove', move, { passive: false });
+    el.addEventListener('touchend', end);
+    el.addEventListener('touchcancel', end);
+    return () => {
+      el.removeEventListener('touchstart', begin);
+      el.removeEventListener('touchmove', move);
+      el.removeEventListener('touchend', end);
+      el.removeEventListener('touchcancel', end);
+    };
+  }, [camera, gl]);
+
   useFrame((_, dt) => {
     // Cambio di bersaglio: entra/esce dal focus.
     if (targetKey !== prevKey.current) {
@@ -866,8 +1015,29 @@ function CameraController({ speedRef, target, targetKey }: {
         flight.current.toQuat.setFromRotationMatrix(m);
         mode.current = 'flying';
       } else {
-        mode.current = 'free';
-        euler.current.setFromQuaternion(camera.quaternion);
+        // Riparti l'orbita libera da dove si trova la camera (rispetto al centro).
+        const s = new THREE.Spherical().setFromVector3(camera.position.clone().sub(freeOrbit.current.target));
+        freeOrbit.current.radius = s.radius;
+        freeOrbit.current.theta = s.theta;
+        freeOrbit.current.phi = Math.max(0.06, Math.min(Math.PI - 0.06, s.phi));
+        if (usingTouch.current) {
+          // Su TOUCH: transizione ANIMATA (come l'entrata nel focus) invece dello
+          // scatto. La camera resta dov'è e ruota dolcemente a guardare il centro,
+          // poi passa alla modalità libera (orbita attorno all'origine).
+          const toPos = new THREE.Vector3()
+            .setFromSpherical(new THREE.Spherical(freeOrbit.current.radius, freeOrbit.current.phi, freeOrbit.current.theta))
+            .add(freeOrbit.current.target);
+          const m = new THREE.Matrix4().lookAt(toPos, freeOrbit.current.target, camera.up);
+          flight.current.t = 0;
+          flight.current.fromPos.copy(camera.position);
+          flight.current.toPos.copy(toPos);
+          flight.current.fromQuat.copy(camera.quaternion);
+          flight.current.toQuat.setFromRotationMatrix(m);
+          mode.current = 'toFree';
+        } else {
+          mode.current = 'free';
+          euler.current.setFromQuaternion(camera.quaternion);
+        }
       }
     }
 
@@ -882,10 +1052,31 @@ function CameraController({ speedRef, target, targetKey }: {
       return;
     }
 
+    // Uscita animata dal focus verso la vista libera (touch): stessa easing.
+    if (mode.current === 'toFree') {
+      const f = flight.current;
+      f.t += dt;
+      const x = Math.min(1, f.t / f.dur);
+      const a = x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; // easeInOutCubic
+      camera.position.lerpVectors(f.fromPos, f.toPos, a);
+      camera.quaternion.slerpQuaternions(f.fromQuat, f.toQuat, a);
+      if (f.t >= f.dur) mode.current = 'free';
+      return;
+    }
+
     if (mode.current === 'orbit' && target) {
       const o = orbit.current;
       camera.position.setFromSpherical(new THREE.Spherical(o.radius, o.phi, o.theta)).add(target);
       camera.lookAt(target);
+      return;
+    }
+
+    // FREE mode su TOUCH: orbita attorno al centro del grafo (UX mobile naturale),
+    // invece del fly WASD. Raggio/angoli guidati dai gesti (1 dito ruota, pinch zoom).
+    if (usingTouch.current) {
+      const o = freeOrbit.current;
+      camera.position.setFromSpherical(new THREE.Spherical(o.radius, o.phi, o.theta)).add(o.target);
+      camera.lookAt(o.target);
       return;
     }
 
@@ -1300,8 +1491,9 @@ function Connection({ w, from, to, highlighted, onOver, onMove, onOut }: {
       </mesh>
       <Line
         points={points}
+        worldUnits
         color={highlighted ? '#8fd0ff' : LINK_COLOR}
-        lineWidth={highlighted ? 3.5 + w * 3 : 1 + w * 1.2}
+        lineWidth={(highlighted ? 3.5 + w * 3 : 1 + w * 1.2) * LW}
         transparent
         opacity={highlighted ? 1 : 0.5}
       />
@@ -1340,15 +1532,15 @@ function EdgeSide({ titolo, url, snippet, onOpenPdf }: {
 // Connessione concettuale doc↔doc: sempre visibile (sottile, ambra, opacità ∝
 // forza), con una "tube" invisibile spessa come bersaglio facile per il mouse;
 // si illumina all'hover e all'apertura del pannello.
-function DocConnection({ from, to, arcIndex, arcCount, color, strength, highlighted, dimmed, onOver, onMove, onOut, onClick }: {
-  from: THREE.Vector3; to: THREE.Vector3; arcIndex: number; arcCount: number; color: string; strength: number; highlighted: boolean; dimmed: boolean;
+function DocConnection({ from, to, arcIndex, arcCount, revealDelay, show, color, strength, highlighted, dimmed, onOver, onMove, onOut, onClick }: {
+  from: THREE.Vector3; to: THREE.Vector3; arcIndex: number; arcCount: number; revealDelay: number; show: boolean; color: string; strength: number; highlighted: boolean; dimmed: boolean;
   onOver: (e: { nativeEvent: PointerEvent }) => void;
   onMove: (e: { nativeEvent: PointerEvent }) => void;
   onOut: () => void;
   onClick: () => void;
 }) {
   const curve = useMemo(() => curveOfFan(from, to, arcIndex, arcCount), [from, to, arcIndex, arcCount]);
-  const points = useMemo(() => curve.getPoints(32), [curve]);
+  const initPoints = useMemo(() => curve.getPoints(32), [curve]);
   // Bersaglio di hover GENEROSO: una "tube" invisibile spessa sul TRATTO CENTRALE
   // della curva (lascia liberi gli estremi vicino ai nodi, così l'hover del nodo
   // PDF vince comunque). Non serve essere esattamente sopra la linea.
@@ -1358,11 +1550,43 @@ function DocConnection({ from, to, arcIndex, arcCount, color, strength, highligh
     for (let i = 0; i <= N; i++) pts.push(curve.getPoint(0.16 + 0.68 * (i / N)));
     return new THREE.CatmullRomCurve3(pts);
   }, [curve]);
-  // All'hover schiariamo leggermente lo stesso colore (resta il colore-tipo del
-  // concetto, solo più brillante) e aumentiamo spessore/opacità.
-  const hi = useMemo(() => `#${new THREE.Color(color).lerp(new THREE.Color('#ffffff'), 0.2).getHexString()}`, [color]);
+  // All'hover schiariamo leggermente lo stesso colore (più brillante).
+  const baseColor = useMemo(() => new THREE.Color(color), [color]);
+  const hiColor = useMemo(() => new THREE.Color(color).lerp(new THREE.Color('#ffffff'), 0.2), [color]);
   const w = Math.max(0, Math.min(1, strength));
-  const opacity = dimmed ? 0.12 : highlighted ? 1 : 0.7 + w * 0.3;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const lineRef = useRef<any>(null);
+  const p = useRef(0);                         // 0 = ritirata, 1 = costruita
+  const prevShow = useRef<boolean | null>(null);
+  const transStart = useRef(0);
+
+  // Comparsa/ritiro "a ponte": la linea CRESCE dal nodo A verso B (show) o si
+  // RITIRA verso A (hide), con opacità in dissolvenza, ritardata di revealDelay
+  // così le connessioni appaiono/spariscono una alla volta.
+  useFrame((state, dt) => {
+    const ln = lineRef.current;
+    if (!ln) return;
+    if (prevShow.current !== show) { prevShow.current = show; transStart.current = state.clock.elapsedTime; }
+    const gate = state.clock.elapsedTime - transStart.current - revealDelay;
+    const target = show ? 1 : 0;
+    if (gate >= 0 && p.current !== target) {
+      p.current = THREE.MathUtils.damp(p.current, target, 7, dt);
+      if (Math.abs(p.current - target) < 0.003) p.current = target;
+    }
+    const pv = p.current;
+    const arr = new Float32Array(33 * 3);
+    for (let i = 0; i <= 32; i++) {
+      const pt = curve.getPoint((i / 32) * pv);
+      arr[i * 3] = pt.x; arr[i * 3 + 1] = pt.y; arr[i * 3 + 2] = pt.z;
+    }
+    ln.geometry.setPositions(arr);
+    const fade = Math.min(1, pv * 4);
+    const base = dimmed ? 0.12 : highlighted ? 1 : 0.7 + w * 0.3;
+    ln.material.opacity = base * fade;
+    ln.material.linewidth = (highlighted ? 3.6 + w * 2.7 : 1.25 + w * 1.8) * LW;
+    ln.material.color.copy(highlighted ? hiColor : baseColor);
+  });
+
   return (
     <group
       onPointerOver={(e) => { e.stopPropagation(); onOver(e); }}
@@ -1375,11 +1599,13 @@ function DocConnection({ from, to, arcIndex, arcCount, color, strength, highligh
         <meshBasicMaterial transparent opacity={0} depthWrite={false} />
       </mesh>
       <Line
-        points={points}
-        color={highlighted ? hi : color}
-        lineWidth={highlighted ? 3.6 + w * 2.7 : 1.25 + w * 1.8}
+        ref={lineRef}
+        points={initPoints}
+        worldUnits
+        color={color}
+        lineWidth={(1.25 + w * 1.8) * LW}
         transparent
-        opacity={opacity}
+        opacity={0}
         toneMapped={false}
       />
     </group>
@@ -1387,7 +1613,7 @@ function DocConnection({ from, to, arcIndex, arcCount, color, strength, highligh
 }
 
 const BUNDLE_COLOR = '#ffffff'; // bianco: indica un "fascio" di più connessioni
-const BADGE_FONT = R * 0.012;
+const BADGE_FONT = PDF_DOT * 0.93; // badge ×N dei fasci, legato al pallino (non a R)
 
 // Punto di controllo della Bézier di un arco, interpolato per "apertura" t∈[0,1]:
 // t=0 → curva-base (tutti gli archi coincidono = una linea sola); t=1 → ventaglio.
@@ -1465,7 +1691,7 @@ function AnimArc({ edge, openRef, highlighted, dimmed, onOver, onMove, onOut, on
     const fade = Math.min(1, Math.max(0, (t - 0.04) / 0.5));
     const base = dimmed ? 0.12 : highlighted ? 1 : 0.7 + w * 0.3;
     ln.material.opacity = base * fade;
-    ln.material.linewidth = highlighted ? 3.6 + w * 2.7 : 1.25 + w * 1.8;
+    ln.material.linewidth = (highlighted ? 3.6 + w * 2.7 : 1.25 + w * 1.8) * LW;
     ln.material.color.copy(highlighted ? hiColor : baseColor);
     if (Math.abs(t - lastT.current) > 0.002) {
       lastT.current = t;
@@ -1483,7 +1709,7 @@ function AnimArc({ edge, openRef, highlighted, dimmed, onOver, onMove, onOut, on
       <mesh ref={tubeRef} geometry={tubeGeom} visible={false}>
         <meshBasicMaterial transparent opacity={0} depthWrite={false} />
       </mesh>
-      <Line ref={lineRef} points={initPoints} color={color} lineWidth={1.5} transparent opacity={0} toneMapped={false} />
+      <Line ref={lineRef} points={initPoints} worldUnits color={color} lineWidth={1.5 * LW} transparent opacity={0} toneMapped={false} />
     </group>
   );
 }
@@ -1492,8 +1718,8 @@ function AnimArc({ edge, openRef, highlighted, dimmed, onOver, onMove, onOut, on
 // all'hover, si APRE con animazione nei singoli archi (e si richiude allontanando
 // il mouse). Un click la "fissa" aperta (pinned); il click fuori la richiude
 // (gestito dal genitore via onPointerMissed).
-function Bundle({ edges, pinned, highlightedId, openId, focusedId, onPin, tip, clearTip, setHoverNodes, onArcEnter, onArcLeave, onArcClick }: {
-  edges: DocEdge[]; pinned: boolean; highlightedId: string | null; openId: string | null; focusedId: string | null;
+function Bundle({ edges, revealDelay, show, pinned, highlightedId, openId, focusedId, onPin, tip, clearTip, setHoverNodes, onArcEnter, onArcLeave, onArcClick }: {
+  edges: DocEdge[]; revealDelay: number; show: boolean; pinned: boolean; highlightedId: string | null; openId: string | null; focusedId: string | null;
   onPin: () => void;
   tip: (e: { nativeEvent: PointerEvent }, title: string, lines: string[]) => void;
   clearTip: () => void;
@@ -1519,6 +1745,9 @@ function Bundle({ edges, pinned, highlightedId, openId, focusedId, onPin, tip, c
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const baseRef = useRef<any>(null);
   const badgeRef = useRef<THREE.Group>(null);
+  const rpv = useRef(0);                        // reveal 0→1 (comparsa/ritiro)
+  const prevShow = useRef<boolean | null>(null);
+  const transStart = useRef(0);
 
   const curve = useMemo(() => curveOf(from, to), [from, to]);
   const basePoints = useMemo(() => curve.getPoints(32), [curve]);
@@ -1534,15 +1763,35 @@ function Bundle({ edges, pinned, highlightedId, openId, focusedId, onPin, tip, c
   const wMax = Math.max(...edges.map((e) => Math.max(0, Math.min(1, e.conn.strength))));
   const titles = `${e0.titoloA} ↔ ${e0.titoloB}`;
 
-  useFrame((_, dt) => {
+  useFrame((state, dt) => {
+    // Comparsa/ritiro "a ponte" della linea-base del fascio (gli archi restano
+    // chiusi finché non ci passi sopra), ritardata di revealDelay.
+    if (prevShow.current !== show) { prevShow.current = show; transStart.current = state.clock.elapsedTime; }
+    const gate = state.clock.elapsedTime - transStart.current - revealDelay;
+    const revTarget = show ? 1 : 0;
+    if (gate >= 0 && rpv.current !== revTarget) {
+      rpv.current = THREE.MathUtils.damp(rpv.current, revTarget, 7, dt);
+      if (Math.abs(rpv.current - revTarget) < 0.003) rpv.current = revTarget;
+    }
+    const rp = rpv.current;
+    if (baseRef.current) {
+      const arr = new Float32Array(33 * 3);
+      for (let i = 0; i <= 32; i++) {
+        const pt = curve.getPoint((i / 32) * rp);
+        arr[i * 3] = pt.x; arr[i * 3 + 1] = pt.y; arr[i * 3 + 2] = pt.z;
+      }
+      baseRef.current.geometry.setPositions(arr);
+    }
+    const revFade = Math.min(1, rp * 4);
+
     const cur = openRef.current;
     let next = cur + (target - cur) * Math.min(1, dt * 8); // ease esponenziale
     if (Math.abs(next - target) < 0.002) next = target;
     openRef.current = next;
     const t = next;
     const dim = bundleDimmed ? 0.22 : 1;
-    if (baseRef.current) baseRef.current.material.opacity = (0.55 + wMax * 0.3) * Math.max(0, 1 - t * 1.4) * dim;
-    if (badgeRef.current) badgeRef.current.visible = t < 0.6 && !bundleDimmed;
+    if (baseRef.current) baseRef.current.material.opacity = (0.55 + wMax * 0.3) * Math.max(0, 1 - t * 1.4) * dim * revFade;
+    if (badgeRef.current) badgeRef.current.visible = t < 0.6 && !bundleDimmed && rp >= 1;
   });
 
   return (
@@ -1559,7 +1808,7 @@ function Bundle({ edges, pinned, highlightedId, openId, focusedId, onPin, tip, c
         <meshBasicMaterial transparent opacity={0} depthWrite={false} />
       </mesh>
       {/* Linea neutra del fascio: sfuma man mano che si apre. */}
-      <Line ref={baseRef} points={basePoints} color={BUNDLE_COLOR} lineWidth={2.6 + wMax * 2.6} transparent opacity={0.55} toneMapped={false} />
+      <Line ref={baseRef} points={basePoints} worldUnits color={BUNDLE_COLOR} lineWidth={(2.6 + wMax * 2.6) * LW} transparent opacity={0} toneMapped={false} />
       {/* Badge col conteggio: visibile quando il fascio è chiuso. */}
       <group ref={badgeRef}>
         <Billboard position={mid}>
