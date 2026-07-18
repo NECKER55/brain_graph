@@ -208,6 +208,7 @@ export function Viewer() {
                   connections={connections}
                   showConnections={showConnections}
                   onToggleConnections={() => setShowConnections((v) => !v)}
+                  onSetConnections={setShowConnections}
                   onSelect={setSelected}
                   selectedId={selected?.id}
                   onOpenPdf={(url, titolo, highlight) => setPdfView({ url, titolo, highlight })}

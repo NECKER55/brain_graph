@@ -3,7 +3,7 @@ import { Response } from 'express';
 import { AuthRequest } from '../types';
 import { prisma } from '../lib/prisma';
 import { CATEGORY_POSITIONS } from '../services/categories';
-import { findConnections } from '../services/connections';
+import { findConnections, CONNECTION_KINDS, type ConnectionKind } from '../services/connections';
 
 async function getPersonaId(credenzialiId: string): Promise<string | null> {
   const persona = await prisma.persona.findUnique({ where: { credenzialiId } });
@@ -85,6 +85,165 @@ function connKey(a: string, b: string, concept: string): string {
   return `${lo}|${hi}|${concept.trim().toLowerCase()}`;
 }
 
+// Campi restituiti da tutte le rotte che elencano le connessioni.
+const CONNECTION_SELECT = {
+  id: true, fileAId: true, fileBId: true,
+  // `kind` → colore della linea per tipo (legenda). Coerente con rebuild/export.
+  concept: true, kind: true, explanation: true, snippetA: true, snippetB: true, strength: true,
+} as const;
+
+function listConnections(personaId: string) {
+  return prisma.connection.findMany({
+    where: { personaId },
+    select: CONNECTION_SELECT,
+    orderBy: { strength: 'desc' },
+  });
+}
+
+// Contesto condiviso da anteprima, conferma e rebuild: quali file esistono,
+// quali connessioni vanno rimosse (orfane, o superate dall'arrivo del PDF
+// inglese) e le chiavi di quelle che restano — per non riproporre doppioni.
+// NON scrive nulla: è solo il "piano".
+async function connectionContext(personaId: string, replace: boolean) {
+  const allFiles = await prisma.file.findMany({ where: { personaId }, select: { id: true, url_pdf_en: true } });
+  const validIds = new Set(allFiles.map((f) => f.id));
+  const englishIds = new Set(allFiles.filter((f) => f.url_pdf_en).map((f) => f.id));
+  const isEnglishPair = (a: string, b: string) => englishIds.has(a) && englishIds.has(b);
+
+  const existing = await prisma.connection.findMany({
+    where: { personaId },
+    select: { id: true, fileAId: true, fileBId: true, concept: true, english: true },
+  });
+  const isStale = (e: typeof existing[number]) =>
+    !validIds.has(e.fileAId) || !validIds.has(e.fileBId) ||
+    (isEnglishPair(e.fileAId, e.fileBId) && !e.english);
+
+  const staleIds = replace ? existing.map((e) => e.id) : existing.filter(isStale).map((e) => e.id);
+  const have = replace
+    ? new Set<string>()
+    : new Set(existing.filter((e) => !isStale(e)).map((e) => connKey(e.fileAId, e.fileBId, e.concept)));
+
+  return { validIds, isEnglishPair, staleIds, have };
+}
+
+// Documenti con testo estratto, nel formato atteso da findConnections.
+async function connectionDocs(personaId: string) {
+  const files = await prisma.file.findMany({
+    where: { personaId, testo: { not: null } },
+    select: { id: true, titolo: true, testo: true },
+    orderBy: { createdAt: 'asc' },
+  });
+  return files
+    .filter((f) => (f.testo ?? '').trim().length > 0)
+    .map((f) => ({ id: f.id, titolo: f.titolo, testo: f.testo as string }));
+}
+
+// ─── POST /api/graph/connections/preview ──────────────────────
+// Interroga l'AI e restituisce le connessioni PROPOSTE senza salvarne alcuna:
+// l'utente le vede sul grafo e sceglie quali tenere, poi conferma con /commit.
+// Gli id sono provvisori (`p0`, `p1`, …): servono solo alla selezione nella UI.
+export async function previewConnections(req: AuthRequest, res: Response): Promise<void> {
+  const personaId = await getPersonaId(req.user.sub);
+  if (!personaId) {
+    res.status(404).json({ error: 'USER_NOT_FOUND', message: 'User not found.' });
+    return;
+  }
+
+  try {
+    const replace = req.body?.replace === true;
+    const { validIds, isEnglishPair, staleIds, have } = await connectionContext(personaId, replace);
+    const docs = await connectionDocs(personaId);
+
+    let candidates: Array<{ id: string; english: boolean } & Awaited<ReturnType<typeof findConnections>>[number]> = [];
+    if (docs.length >= 2) {
+      console.log(`[connections] persona=${personaId}: preview over ${docs.length} documents…`);
+      const found = await findConnections(docs);
+      candidates = found
+        .filter((c) => {
+          if (!validIds.has(c.fileAId) || !validIds.has(c.fileBId)) return false;
+          const k = connKey(c.fileAId, c.fileBId, c.concept);
+          if (have.has(k)) return false;
+          have.add(k); // dedup anche all'interno dello stesso run
+          return true;
+        })
+        .map((c, i) => ({ ...c, id: `p${i}`, english: isEnglishPair(c.fileAId, c.fileBId) }));
+      console.log(`[connections] persona=${personaId}: ${candidates.length} candidate(s) proposed.`);
+    }
+
+    res.json({ candidates, staleCount: staleIds.length, replace });
+  } catch (error) {
+    console.error('Errore durante l\'anteprima delle connessioni:', error);
+    const message = error instanceof Error ? error.message : 'Errore sconosciuto';
+    res.status(500).json({ error: 'CONNECTIONS_FAILED', message });
+  }
+}
+
+// ─── POST /api/graph/connections/commit ───────────────────────
+// Salva le connessioni scelte dall'utente in anteprima. Non richiama l'AI: i
+// dati arrivano dal client, quindi vengono RIVALIDATI qui (file dell'utente,
+// tipo noto, forza in 0..1, niente doppioni) prima di finire nel database.
+// La rimozione delle connessioni superate viene ricalcolata lato server: il
+// client non può indicare che cosa cancellare.
+export async function commitConnections(req: AuthRequest, res: Response): Promise<void> {
+  const personaId = await getPersonaId(req.user.sub);
+  if (!personaId) {
+    res.status(404).json({ error: 'USER_NOT_FOUND', message: 'User not found.' });
+    return;
+  }
+
+  const replace = req.body?.replace === true;
+  const { validIds, isEnglishPair, staleIds, have } = await connectionContext(personaId, replace);
+  const incoming: unknown[] = Array.isArray(req.body?.connections) ? req.body.connections : [];
+
+  const text = (v: unknown, max: number): string | null =>
+    typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null;
+
+  const toInsert: Array<{
+    fileAId: string; fileBId: string; concept: string; kind: ConnectionKind;
+    explanation: string | null; snippetA: string | null; snippetB: string | null;
+    strength: number; english: boolean;
+  }> = [];
+
+  for (const raw of incoming) {
+    if (!raw || typeof raw !== 'object') continue;
+    const c = raw as Record<string, unknown>;
+    const fileAId = typeof c.fileAId === 'string' ? c.fileAId : '';
+    const fileBId = typeof c.fileBId === 'string' ? c.fileBId : '';
+    if (!fileAId || !fileBId || fileAId === fileBId) continue;
+    // Solo file dell'utente autenticato: impedisce di legare documenti altrui.
+    if (!validIds.has(fileAId) || !validIds.has(fileBId)) continue;
+
+    const concept = text(c.concept, 300);
+    if (!concept) continue;
+    const key = connKey(fileAId, fileBId, concept);
+    if (have.has(key)) continue; // già presente, o duplicato nel payload
+    have.add(key);
+
+    toInsert.push({
+      fileAId,
+      fileBId,
+      concept,
+      kind: CONNECTION_KINDS.includes(c.kind as ConnectionKind) ? (c.kind as ConnectionKind) : 'same_concept',
+      explanation: text(c.explanation, 2000),
+      snippetA: text(c.snippetA, 2000),
+      snippetB: text(c.snippetB, 2000),
+      strength: typeof c.strength === 'number' && Number.isFinite(c.strength)
+        ? Math.max(0, Math.min(1, c.strength))
+        : 0.5,
+      english: isEnglishPair(fileAId, fileBId),
+    });
+  }
+
+  const ops = [];
+  if (staleIds.length) ops.push(prisma.connection.deleteMany({ where: { personaId, id: { in: staleIds } } }));
+  if (toInsert.length) ops.push(prisma.connection.createMany({ data: toInsert.map((c) => ({ personaId, ...c })) }));
+  if (ops.length) await prisma.$transaction(ops);
+  console.log(`[connections] persona=${personaId}: committed +${toInsert.length}, -${staleIds.length}.`);
+
+  const connections = await listConnections(personaId);
+  res.json({ connections, count: connections.length, added: toInsert.length, removed: staleIds.length });
+}
+
 // ─── POST /api/graph/connections/rebuild ──────────────────────
 // Calcola le connessioni concettuali tra i PDF dell'utente con una chiamata
 // all'AI e le UNISCE a quelle esistenti (dedup per coppia+concetto): i legami
@@ -99,42 +258,11 @@ export async function rebuildConnections(req: AuthRequest, res: Response): Promi
   }
 
   try {
-    const files = await prisma.file.findMany({
-      where: { personaId, testo: { not: null } },
-      select: { id: true, titolo: true, testo: true },
-      orderBy: { createdAt: 'asc' },
-    });
-
-    // Id di TUTTI i file dell'utente (per scartare le connessioni orfane) e
-    // quelli che hanno il PDF inglese (testo già aggiornato all'inglese dall'attach).
-    const allFiles = await prisma.file.findMany({ where: { personaId }, select: { id: true, url_pdf_en: true } });
-    const validIds = new Set(allFiles.map((f) => f.id));
-    const englishIds = new Set(allFiles.filter((f) => f.url_pdf_en).map((f) => f.id));
-    const isEnglishPair = (a: string, b: string) => englishIds.has(a) && englishIds.has(b);
-
     // replace=true → ripartire da zero (rimpiazza tutto); altrimenti UNISCE i
     // nuovi legami a quelli esistenti senza perderli.
     const replace = req.body?.replace === true;
-
-    // Connessioni esistenti. Da rimuovere: orfane (file mancante) e — per
-    // sostituire automaticamente con l'inglese — quelle di una coppia ora tutta
-    // inglese che NON erano già in inglese.
-    const existing = await prisma.connection.findMany({
-      where: { personaId },
-      select: { id: true, fileAId: true, fileBId: true, concept: true, english: true },
-    });
-    const isStale = (e: typeof existing[number]) =>
-      !validIds.has(e.fileAId) || !validIds.has(e.fileBId) ||
-      (isEnglishPair(e.fileAId, e.fileBId) && !e.english);
-    const staleIds = replace ? existing.map((e) => e.id) : existing.filter(isStale).map((e) => e.id);
-    // Dedup solo contro le connessioni che restano (non rimosse).
-    const have = replace
-      ? new Set<string>()
-      : new Set(existing.filter((e) => !isStale(e)).map((e) => connKey(e.fileAId, e.fileBId, e.concept)));
-
-    const docs = files
-      .filter((f) => (f.testo ?? '').trim().length > 0)
-      .map((f) => ({ id: f.id, titolo: f.titolo, testo: f.testo as string }));
+    const { validIds, isEnglishPair, staleIds, have } = await connectionContext(personaId, replace);
+    const docs = await connectionDocs(personaId);
 
     type ToInsert = Awaited<ReturnType<typeof findConnections>>[number] & { english: boolean };
     let toInsert: ToInsert[] = [];
@@ -157,20 +285,12 @@ export async function rebuildConnections(req: AuthRequest, res: Response): Promi
     }
 
     const ops = [];
-    if (staleIds.length) ops.push(prisma.connection.deleteMany({ where: { id: { in: staleIds } } }));
+    if (staleIds.length) ops.push(prisma.connection.deleteMany({ where: { personaId, id: { in: staleIds } } }));
     if (toInsert.length) ops.push(prisma.connection.createMany({ data: toInsert.map((c) => ({ personaId, ...c })) }));
     if (ops.length) await prisma.$transaction(ops);
     console.log(`[connections] persona=${personaId}: +${toInsert.length} new, -${staleIds.length} stale.`);
 
-    const connections = await prisma.connection.findMany({
-      where: { personaId },
-      select: {
-        id: true, fileAId: true, fileBId: true,
-        concept: true, kind: true, explanation: true, snippetA: true, snippetB: true, strength: true,
-      },
-      orderBy: { strength: 'desc' },
-    });
-
+    const connections = await listConnections(personaId);
     res.json({ connections, count: connections.length, added: toInsert.length });
   } catch (error) {
     console.error('Errore durante il calcolo delle connessioni:', error);

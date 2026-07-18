@@ -9,6 +9,7 @@ import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Text, Billboard, Stars, Line, useGLTF } from '@react-three/drei';
 import * as THREE from 'three';
 import { pdfStreamUrl, videoStreamUrl, type CategoryPosition, type Connection, type GraphData, type GraphNode } from './api';
+import { CONNECTION_KINDS, colorByKind } from './connectionKinds';
 
 const R = 9000; // sphere radius (raddoppiato: sfera e distanze fra i nodi ×2).
 // I pallini (PDF_DOT/CAT_DOT) restano in unità assolute, così i nodi risultano il
@@ -275,6 +276,19 @@ interface Props {
   showConnections?: boolean;
   // Callback del pulsante toggle (mostrato nel pannello in-scena, come la legenda).
   onToggleConnections?: () => void;
+  // Imposta esplicitamente la visibilità delle connessioni (usata dal tour, che
+  // le accende nel momento in cui le spiega e le rispegne al restart).
+  onSetConnections?: (v: boolean) => void;
+  // ─── Anteprima delle connessioni proposte dall'AI ───────────
+  // Legami NON ancora salvati: si disegnano tratteggiati e pulsanti accanto a
+  // quelli reali, così si vede subito dove atterrerebbero prima di accettarli.
+  previewConnections?: Connection[];
+  // Id dei candidati attualmente accettati (gli altri restano visibili, spenti).
+  previewAccepted?: ReadonlySet<string>;
+  // Click su un candidato nel grafo → lo accetta/scarta.
+  onTogglePreview?: (id: string) => void;
+  // Candidato evidenziato dalla lista (hover su una riga del pannello).
+  previewFocusId?: string | null;
   onSelect: (node: GraphNode) => void;
   selectedId?: string | null;
   // Apre il PDF di un documento evidenziando la frase della connessione.
@@ -301,23 +315,6 @@ interface DocEdge {
 
 const DOC_LINK_COLOR = '#f0a830'; // accento ambra per il pannello connessione
 
-// Il COLORE di una connessione dipende dal TIPO di relazione tra i due documenti
-// (non dal testo del concetto): un insieme piccolo e stabile di categorie, ognuna
-// con un colore e un significato fissi → la legenda spiega la regola, non una
-// mappa colore→concetto che cambierebbe coi dati.
-// Colori molto accesi/saturi e ben separati per tonalità, così si distinguono a
-// colpo d'occhio (e dal bianco del "fascio" multiplo BUNDLE_COLOR).
-const CONNECTION_KINDS: { key: string; label: string; color: string; desc: string }[] = [
-  { key: 'same_concept', label: 'Same concept', color: '#00ff6a', desc: 'Both notes cover the same specific concept' },
-  { key: 'applies', label: 'Applies / uses', color: '#2b6bff', desc: 'One note applies a concept the other develops in depth' },
-  { key: 'builds_on', label: 'Builds on', color: '#c43bff', desc: 'One extends, generalizes or is a prerequisite for the other' },
-  { key: 'contrast', label: 'Contrast', color: '#ff7a00', desc: 'Different or competing approaches to the same problem' },
-];
-const KIND_COLOR = new Map(CONNECTION_KINDS.map((k) => [k.key, k.color]));
-const KIND_FALLBACK = '#9aa0c4';
-function colorByKind(kind: string | undefined): string {
-  return (kind && KIND_COLOR.get(kind)) || KIND_FALLBACK;
-}
 
 function hueColor(hue: number, l = 62, s = 75) {
   return new THREE.Color().setHSL((((hue % 360) + 360) % 360) / 360, s / 100, l / 100);
@@ -339,7 +336,41 @@ const IS_TOUCH = typeof window !== 'undefined' && !!window.matchMedia?.('(pointe
 const CONN_REVEAL_STAGGER = 0.1; // secondi di ritardo tra una connessione e la successiva
 const CONN_HIDE_MS = 3600;       // finestra per animare il RITIRO prima di smontare
 
-export function Graph3D({ data, categories, connections = [], showConnections = true, onToggleConnections, onSelect, selectedId, onOpenPdf }: Props) {
+// ─── Tour guidato ─────────────────────────────────────────────
+// All'ingresso nella pagina la camera compie un breve "viaggio" automatico che
+// mostra le parti della mappa: sfera → continenti → documento → connessioni →
+// singolo legame. Poche parole per tappa: si guarda, non si legge.
+const UP_AXIS = new THREE.Vector3(0, 1, 0);
+interface TourStep {
+  title: string;
+  body: string;
+  pos: THREE.Vector3;       // dove arriva la camera
+  look: THREE.Vector3;      // cosa guarda
+  travel: number;           // secondi di volo fino a pos
+  hold: number;             // secondi di sosta (con lenta deriva orbitale)
+  orbit: number;            // rad/sec di deriva attorno a `look` durante la sosta
+  connections?: boolean;    // visibilità delle connessioni da imporre alla tappa
+  snap?: boolean;           // salta il volo e posiziona la camera di colpo (tappa iniziale)
+}
+const easeInOut = (x: number) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
+// Il tour parte da solo una volta per SESSIONE del browser: chi entra la prima
+// volta lo vede, chi ricarica la pagina dieci volte di fila no. Il pulsante di
+// riavvio resta sempre disponibile.
+const TOUR_SEEN_KEY = 'grafo.tour.seen';
+function tourAlreadySeen(): boolean {
+  // sessionStorage può lanciare (Safari in navigazione privata): in quel caso
+  // il tour parte comunque, meglio che non partire mai.
+  try { return sessionStorage.getItem(TOUR_SEEN_KEY) === '1'; } catch { return false; }
+}
+function markTourSeen(): void {
+  try { sessionStorage.setItem(TOUR_SEEN_KEY, '1'); } catch { /* storage non disponibile */ }
+}
+
+export function Graph3D({
+  data, categories, connections = [], showConnections = true, onToggleConnections, onSetConnections,
+  previewConnections = [], previewAccepted, onTogglePreview, previewFocusId = null,
+  onSelect, selectedId, onOpenPdf,
+}: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const [tip, setTip] = useState<Tip | null>(null);
   // Legenda richiudibile: chiusa di default su mobile per non invadere lo schermo.
@@ -511,6 +542,30 @@ export function Graph3D({ data, categories, connections = [], showConnections = 
     });
   }, [connections, posOfNode, nodeInfo]);
 
+  // Candidati in anteprima risolti alle posizioni 3D. Stesso "ventaglio" degli
+  // archi reali, così più proposte tra la stessa coppia non si sovrappongono.
+  const previewEdges = useMemo<DocEdge[]>(() => {
+    type Partial = Omit<DocEdge, 'arcIndex' | 'arcCount'>;
+    const partials: Partial[] = [];
+    for (const c of previewConnections) {
+      const from = posOfNode.get(c.fileAId);
+      const to = posOfNode.get(c.fileBId);
+      const a = nodeInfo.get(c.fileAId);
+      const b = nodeInfo.get(c.fileBId);
+      if (!from || !to || !a || !b) continue;
+      const pairKey = [c.fileAId, c.fileBId].sort().join('|');
+      partials.push({ conn: c, from, to, titoloA: a.titolo, titoloB: b.titolo, urlA: a.url, urlB: b.url, pairKey });
+    }
+    const total = new Map<string, number>();
+    for (const p of partials) total.set(p.pairKey, (total.get(p.pairKey) ?? 0) + 1);
+    const seen = new Map<string, number>();
+    return partials.map((e) => {
+      const idx = seen.get(e.pairKey) ?? 0;
+      seen.set(e.pairKey, idx + 1);
+      return { ...e, arcIndex: idx, arcCount: total.get(e.pairKey) ?? 1 };
+    });
+  }, [previewConnections, posOfNode, nodeInfo]);
+
   // Connessioni raggruppate per coppia di documenti: una coppia con più
   // connessioni si mostra come UN solo "fascio" che all'hover si apre a ventaglio.
   const edgeGroups = useMemo(() => {
@@ -560,6 +615,133 @@ export function Graph3D({ data, categories, connections = [], showConnections = 
     if (pinnedPair) { const [a, b] = pinnedPair.split('|'); s.add(a); s.add(b); }
     return s;
   }, [hoverNodes, openEdge, pinnedPair]);
+
+  // ─── Tour guidato ───────────────────────────────────────────
+  // Le tappe si costruiscono dai DATI (documento più connesso, suo continente,
+  // sua connessione più forte): il viaggio funziona con qualsiasi libreria e
+  // non punta mai a un nodo che non esiste.
+  const tourSteps = useMemo<TourStep[]>(() => {
+    if (nodes3.length === 0) return [];
+    // Documento "protagonista": quello con più connessioni (o il primo).
+    const degree = new Map<string, number>();
+    for (const c of connections) {
+      degree.set(c.fileAId, (degree.get(c.fileAId) ?? 0) + 1);
+      degree.set(c.fileBId, (degree.get(c.fileBId) ?? 0) + 1);
+    }
+    const hero = nodes3.reduce((best, d) =>
+      (degree.get(d.node.id) ?? 0) > (degree.get(best.node.id) ?? 0) ? d : best, nodes3[0]);
+    const heroPos = hero.pos;
+    // Direzione "verso l'esterno" della sfera: da lì il nodo si stacca dallo sfondo.
+    const outward = heroPos.lengthSq() > 1e-6 ? heroPos.clone().normalize() : new THREE.Vector3(0, 0, 1);
+    // Continente più vicino al protagonista: il gruppo di cui fa parte.
+    const cont = conts3.length
+      ? conts3.reduce((best, c) => (c.pos.distanceToSquared(heroPos) < best.pos.distanceToSquared(heroPos) ? c : best), conts3[0])
+      : null;
+    // Connessione più forte che tocca il protagonista (o la più forte in assoluto).
+    const heroEdge = docEdges.length
+      ? docEdges.reduce((best, e) => {
+        const touches = (x: DocEdge) => (x.conn.fileAId === hero.node.id || x.conn.fileBId === hero.node.id ? 1 : 0);
+        const score = (x: DocEdge) => touches(x) * 10 + (x.conn.strength ?? 0);
+        return score(e) > score(best) ? e : best;
+      }, docEdges[0])
+      : null;
+
+    const steps: TourStep[] = [
+      {
+        title: 'Your knowledge sphere',
+        body: 'Every PDF you upload becomes a star in here.',
+        pos: new THREE.Vector3(0, 0, R * 2.4),
+        look: new THREE.Vector3(0, 0, 0),
+        travel: 0, hold: 4, orbit: 0.05, connections: false, snap: true,
+      },
+    ];
+    if (cont) {
+      steps.push({
+        title: 'Topics form continents',
+        body: 'Related subjects cluster together on the surface.',
+        pos: cont.pos.clone().multiplyScalar(1.35),
+        look: cont.pos.clone(),
+        travel: 2.8, hold: 3.4, orbit: 0.06,
+      });
+    }
+    steps.push({
+      title: 'Each star is a document',
+      body: 'Its position comes from the topics it talks about.',
+      pos: heroPos.clone().addScaledVector(outward, PDF_DOT * 16),
+      look: heroPos.clone(),
+      travel: 2.6, hold: 3.2, orbit: 0.12,
+    });
+    if (heroEdge) {
+      steps.push({
+        title: 'Connections, on',
+        body: 'The AI links notes that share a concept. Watch them bridge.',
+        pos: heroPos.clone().addScaledVector(outward, R * 0.5),
+        look: heroPos.clone(),
+        travel: 2.6, hold: 5.2, orbit: 0.05, connections: true,
+      });
+      // Primo piano su un singolo legame: a metà arco, scostato di lato così si
+      // vede la curva per intero invece che di punta.
+      const mid = curveOf(heroEdge.from, heroEdge.to).getPoint(0.5);
+      const span = heroEdge.from.distanceTo(heroEdge.to) || PDF_DOT * 20;
+      const side = mid.lengthSq() > 1e-6 ? mid.clone().normalize() : new THREE.Vector3(0, 0, 1);
+      steps.push({
+        title: 'Colour tells you how',
+        body: 'Hover a link for the concept, click it for the sentences.',
+        pos: mid.clone().addScaledVector(side, Math.max(span * 0.55, PDF_DOT * 14)),
+        look: mid,
+        travel: 2.4, hold: 4.4, orbit: 0.09,
+      });
+    }
+    steps.push({
+      title: 'Your turn',
+      body: IS_TOUCH
+        ? 'One finger to rotate · pinch to zoom · tap a star to open it.'
+        : 'WASD to fly · hold the right button and drag to look around.',
+      pos: new THREE.Vector3(0.55, 0.35, 0.75).normalize().multiplyScalar(R * 1.7),
+      look: new THREE.Vector3(0, 0, 0),
+      travel: 2.8, hold: 3.6, orbit: 0.04,
+    });
+    return steps;
+  }, [nodes3, conts3, docEdges, connections]);
+
+  // Indice della tappa corrente; null = tour non attivo (movimento libero).
+  const [tourStep, setTourStep] = useState<number | null>(null);
+  const tourActive = tourStep !== null && tourStep < tourSteps.length;
+  const step = tourActive ? tourSteps[tourStep] : null;
+  const autoStarted = useRef(false);
+
+  // Avvio automatico all'ingresso nella pagina, appena i dati ci sono (una volta
+  // per sessione del browser).
+  useEffect(() => {
+    if (autoStarted.current || tourSteps.length === 0) return;
+    autoStarted.current = true;
+    if (tourAlreadySeen()) return;
+    markTourSeen();
+    setTourStep(0);
+  }, [tourSteps.length]);
+
+  // Ogni tappa può imporre la visibilità delle connessioni (le accende quando
+  // le spiega): è così che l'utente le vede "spargersi" mentre gliene parliamo.
+  useEffect(() => {
+    if (!step || step.connections === undefined) return;
+    if (step.connections !== showConnections) onSetConnections?.(step.connections);
+  }, [step, showConnections, onSetConnections]);
+
+  // Avanza di una tappa (o chiude, se era l'ultima). Usata dall'auto-avanzamento,
+  // dal pulsante "avanti" e — su touch — dal tap sulla scena.
+  function advanceTour() {
+    setTourStep((i) => (i === null ? null : i + 1 < tourSteps.length ? i + 1 : null));
+  }
+  function endTour() { setTourStep(null); }
+  // Restart: connessioni di nuovo spente e camera riportata di colpo lontano
+  // (la prima tappa ha `snap`), così il viaggio riparte davvero dall'inizio.
+  function restartTour() {
+    onSetConnections?.(false);
+    setOpenEdge(null);
+    setPinnedPair(null);
+    setTip(null);
+    setTourStep(0);
+  }
 
   return (
     <div
@@ -690,6 +872,32 @@ export function Graph3D({ data, categories, connections = [], showConnections = 
           );
         })}
 
+        {/* Connessioni PROPOSTE (anteprima): tratteggiate e pulsanti, in attesa
+            di un sì o di un no. Un click sull'arco accetta/scarta. */}
+        {previewEdges.map((e) => {
+          const accepted = previewAccepted?.has(e.conn.id) ?? true;
+          return (
+            <PreviewConnection
+              key={e.conn.id}
+              from={e.from}
+              to={e.to}
+              arcIndex={e.arcIndex}
+              arcCount={e.arcCount}
+              color={colorByKind(e.conn.kind)}
+              strength={e.conn.strength}
+              accepted={accepted}
+              focused={previewFocusId === e.conn.id}
+              onOver={(ev) => {
+                setHoverNodes([e.conn.fileAId, e.conn.fileBId]);
+                tipAt(ev, e.conn.concept, [`${e.titoloA} ↔ ${e.titoloB}`, accepted ? 'Click to discard' : 'Click to keep']);
+              }}
+              onMove={(ev) => tipAt(ev, e.conn.concept, [`${e.titoloA} ↔ ${e.titoloB}`, accepted ? 'Click to discard' : 'Click to keep'])}
+              onOut={() => { setHoverNodes(null); setTip(null); }}
+              onClick={() => onTogglePreview?.(e.conn.id)}
+            />
+          );
+        })}
+
         {/* Documents */}
         {nodes3.map((d) => {
           const nodeHi = hiNodes.has(d.node.id);          // coinvolto dalla connessione in focus
@@ -710,7 +918,8 @@ export function Graph3D({ data, categories, connections = [], showConnections = 
           );
         })}
 
-        <CameraController speedRef={speedMult} target={selectedPos} targetKey={selectedId ?? null} />
+        <CameraController speedRef={speedMult} target={selectedPos} targetKey={selectedId ?? null} frozen={tourActive} />
+        <TourController step={step} stepIndex={tourStep ?? -1} onDone={advanceTour} />
         <VideoRealController selectedId={selectedId ?? null} />
       </Canvas>
 
@@ -805,8 +1014,94 @@ export function Graph3D({ data, categories, connections = [], showConnections = 
         </div>
       )}
 
+      {/* Tour: scudo trasparente sopra la scena — durante il viaggio i click e
+          l'hover non devono selezionare nodi o aprire tooltip. Su TOUCH il tap
+          sulla scena fa avanzare: è il gesto che ci si aspetta da un tutorial su
+          telefono (niente pulsanti da centrare mentre la camera si muove). */}
+      {tourActive && (
+        <div
+          style={{ position: 'absolute', inset: 0, zIndex: 28, cursor: IS_TOUCH ? 'pointer' : 'default' }}
+          onClick={IS_TOUCH ? advanceTour : undefined}
+        />
+      )}
+
+      {/* Tour: scheda della tappa corrente (poche parole, avanza da sola).
+          Su mobile occupa la larghezza dello schermo, sta sopra la barra di
+          sistema (safe-area) e ha bersagli grandi da toccare col pollice. */}
+      {step && (
+        <div
+          className="glass-panel stellar-border anim-fadeUp"
+          key={tourStep}
+          style={{
+            position: 'absolute', zIndex: 40, color: '#e8ecff',
+            ...(IS_TOUCH
+              ? { left: 12, right: 12, bottom: 'calc(12px + env(safe-area-inset-bottom, 0px))', padding: '16px 18px', borderRadius: 20 }
+              : { left: '50%', transform: 'translateX(-50%)', bottom: 24, width: 380, padding: '14px 18px', borderRadius: 16 }),
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: IS_TOUCH ? 8 : 6 }}>
+            <span style={{ display: 'flex', gap: 5, flex: 1 }}>
+              {tourSteps.map((_, i) => (
+                <span key={i} style={{ width: i === tourStep ? (IS_TOUCH ? 20 : 16) : (IS_TOUCH ? 8 : 6), height: IS_TOUCH ? 8 : 6, borderRadius: 999, background: i <= (tourStep ?? 0) ? '#d0bcff' : 'rgba(255,255,255,0.18)', transition: 'width .3s, background .3s' }} />
+              ))}
+            </span>
+            <button
+              type="button"
+              onClick={endTour}
+              style={{ background: 'none', border: 'none', color: '#a8aec8', cursor: 'pointer', fontSize: IS_TOUCH ? 14 : 12, padding: IS_TOUCH ? '6px 4px' : 0, minHeight: IS_TOUCH ? 32 : undefined }}
+            >
+              Skip
+            </button>
+          </div>
+          <h3 style={{ fontSize: IS_TOUCH ? 18 : 16, fontWeight: 600, lineHeight: 1.2, marginBottom: IS_TOUCH ? 5 : 3 }}>{step.title}</h3>
+          <div style={{ display: 'flex', alignItems: 'flex-end', gap: 12 }}>
+            <p style={{ flex: 1, fontSize: IS_TOUCH ? 14 : 12.5, color: '#cbc3d7', lineHeight: 1.4 }}>{step.body}</p>
+            {/* Avanti: su mobile è un bersaglio pieno da 44px (la scena è comunque
+                tappabile), su desktop una freccia discreta. */}
+            <button
+              type="button"
+              onClick={advanceTour}
+              title="Next"
+              style={{
+                display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 4, flexShrink: 0,
+                border: 'none', cursor: 'pointer', borderRadius: 999,
+                background: IS_TOUCH ? '#d0bcff' : 'rgba(255,255,255,0.08)',
+                color: IS_TOUCH ? '#3c0091' : '#cbc3d7',
+                ...(IS_TOUCH
+                  ? { minWidth: 44, minHeight: 44, padding: '0 16px', fontSize: 14, fontWeight: 600 }
+                  : { width: 30, height: 30 }),
+              }}
+            >
+              {IS_TOUCH && 'Next'}
+              <span className="material-symbols-outlined" style={{ fontSize: IS_TOUCH ? 20 : 18 }}>arrow_forward</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Tour: riavvio, disponibile appena il viaggio è finito o saltato.
+          Su touch: bersaglio da 44px sopra la safe-area. */}
+      {!tourActive && tourSteps.length > 0 && (
+        <button
+          type="button"
+          onClick={restartTour}
+          title="Replay the guided tour"
+          className="glass-panel stellar-border"
+          style={{
+            position: 'absolute', zIndex: 20, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6,
+            border: 'none', color: '#cbc3d7', cursor: 'pointer', borderRadius: 999,
+            ...(IS_TOUCH
+              ? { right: 12, bottom: 'calc(12px + env(safe-area-inset-bottom, 0px))', minWidth: 44, minHeight: 44, padding: '0 16px', fontSize: 14 }
+              : { right: 16, bottom: 16, padding: '8px 12px', fontSize: 12 }),
+          }}
+        >
+          <span className="material-symbols-outlined" style={{ fontSize: IS_TOUCH ? 20 : 18 }}>replay</span>
+          Tour
+        </button>
+      )}
+
       {/* Controls hint */}
-      <div className="glass-panel stellar-border" style={{ position: 'absolute', left: 16, bottom: 16, padding: '10px 14px', borderRadius: 12, fontSize: 12, zIndex: 20, color: '#cbc3d7' }}>
+      <div className="glass-panel stellar-border" style={{ position: 'absolute', left: 16, bottom: 16, padding: '10px 14px', borderRadius: 12, fontSize: 12, zIndex: 20, color: '#cbc3d7', display: tourActive ? 'none' : undefined }}>
         {selectedId ? (
           IS_TOUCH ? (
             <>
@@ -841,10 +1136,12 @@ export function Graph3D({ data, categories, connections = [], showConnections = 
 //    attorno ad esso (tasto centrale = ruota, rotellina = zoom) come se fosse
 //    bloccata su una sfera invisibile centrata sul PDF. Si esce dal focus
 //    quando la selezione cambia o viene chiusa.
-function CameraController({ speedRef, target, targetKey }: {
+function CameraController({ speedRef, target, targetKey, frozen = false }: {
   speedRef: React.MutableRefObject<number>;
   target: THREE.Vector3 | null;
   targetKey: string | null;
+  // Durante il tour la camera è guidata da TourController: qui non tocchiamo nulla.
+  frozen?: boolean;
 }) {
   const { camera, gl } = useThree();
   const keys = useRef<Record<string, boolean>>({});
@@ -992,7 +1289,23 @@ function CameraController({ speedRef, target, targetKey }: {
     };
   }, [camera, gl]);
 
+  // Fine del tour: la camera è altrove rispetto a quando siamo stati congelati.
+  // Risincronizziamo orientamento (free look) e orbita libera (touch), altrimenti
+  // il primo trascinamento farebbe uno scatto verso lo stato vecchio.
+  useEffect(() => {
+    if (frozen) return;
+    euler.current.setFromQuaternion(camera.quaternion);
+    const s = new THREE.Spherical().setFromVector3(camera.position.clone().sub(freeOrbit.current.target));
+    freeOrbit.current.radius = s.radius;
+    freeOrbit.current.theta = s.theta;
+    freeOrbit.current.phi = Math.max(0.06, Math.min(Math.PI - 0.06, s.phi));
+  }, [frozen, camera]);
+
   useFrame((_, dt) => {
+    // Tour in corso: guida TourController. Allineiamo prevKey così l'uscita dal
+    // tour non innesca un fly-to fantasma.
+    if (frozen) { prevKey.current = targetKey; mode.current = 'free'; return; }
+
     // Cambio di bersaglio: entra/esce dal focus.
     if (targetKey !== prevKey.current) {
       prevKey.current = targetKey;
@@ -1045,7 +1358,7 @@ function CameraController({ speedRef, target, targetKey }: {
       const f = flight.current;
       f.t += dt;
       const x = Math.min(1, f.t / f.dur);
-      const a = x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; // easeInOutCubic
+      const a = easeInOut(x);
       camera.position.lerpVectors(f.fromPos, f.toPos, a);
       camera.quaternion.slerpQuaternions(f.fromQuat, f.toQuat, a);
       if (f.t >= f.dur) mode.current = 'orbit';
@@ -1057,7 +1370,7 @@ function CameraController({ speedRef, target, targetKey }: {
       const f = flight.current;
       f.t += dt;
       const x = Math.min(1, f.t / f.dur);
-      const a = x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; // easeInOutCubic
+      const a = easeInOut(x);
       camera.position.lerpVectors(f.fromPos, f.toPos, a);
       camera.quaternion.slerpQuaternions(f.fromQuat, f.toQuat, a);
       if (f.t >= f.dur) mode.current = 'free';
@@ -1098,6 +1411,77 @@ function CameraController({ speedRef, target, targetKey }: {
       move.normalize().multiplyScalar(speed);
       camera.position.add(move);
     }
+  });
+  return null;
+}
+
+// Distanza di ripresa adattata alla forma dello schermo. La `fov` di three.js è
+// VERTICALE: su uno schermo in verticale (telefono) quella orizzontale si
+// stringe di molto e un'inquadratura pensata per il desktop taglierebbe i lati
+// (la sfera non ci starebbe). Qui la camera arretra lungo la stessa direzione
+// finché l'inquadratura torna piena — così il tour è composto per il telefono,
+// non semplicemente adattato.
+function framedPos(step: TourStep, camera: THREE.Camera, out: THREE.Vector3): THREE.Vector3 {
+  const aspect = (camera as THREE.PerspectiveCamera).aspect || 1;
+  out.subVectors(step.pos, step.look);
+  if (aspect < 1) out.multiplyScalar(Math.min(1 / aspect, 2.2)); // tetto: niente riprese lunarissime
+  return out.add(step.look);
+}
+
+// Camera del tour guidato: per ogni tappa vola dalla posizione corrente a quella
+// della tappa (stessa easing del fly-to sul documento), poi sosta con una lenta
+// deriva orbitale attorno al punto guardato — l'inquadratura non resta mai
+// immobile. A sosta finita chiama onDone (una volta sola) e si passa alla tappa
+// successiva.
+function TourController({ step, stepIndex, onDone }: {
+  step: TourStep | null;
+  stepIndex: number;
+  onDone: () => void;
+}) {
+  const { camera } = useThree();
+  const t = useRef(0);
+  const fired = useRef(false);
+  const started = useRef(-1);
+  const fromPos = useRef(new THREE.Vector3());
+  const fromQuat = useRef(new THREE.Quaternion());
+  const toQuat = useRef(new THREE.Quaternion());
+  const target = useRef(new THREE.Vector3());
+  const offset = useRef(new THREE.Vector3());
+  const mat = useRef(new THREE.Matrix4());
+
+  useFrame((_, dt) => {
+    if (!step) { started.current = -1; return; }
+
+    // Ricalcolata a ogni frame: se il telefono ruota a metà tappa l'inquadratura
+    // si riadatta invece di restare tagliata.
+    const tp = framedPos(step, camera, target.current);
+    toQuat.current.setFromRotationMatrix(mat.current.lookAt(tp, step.look, camera.up));
+
+    if (started.current !== stepIndex) {
+      started.current = stepIndex;
+      t.current = 0;
+      fired.current = false;
+      if (step.snap) { camera.position.copy(tp); camera.quaternion.copy(toQuat.current); }
+      fromPos.current.copy(camera.position);
+      fromQuat.current.copy(camera.quaternion);
+    }
+
+    t.current += dt;
+    const travel = step.snap ? 0 : step.travel;
+    if (t.current < travel) {
+      const a = easeInOut(t.current / travel);
+      camera.position.lerpVectors(fromPos.current, tp, a);
+      camera.quaternion.slerpQuaternions(fromQuat.current, toQuat.current, a);
+      return;
+    }
+
+    // Sosta: orbita lentissima attorno al punto guardato (respiro dell'inquadratura).
+    const held = t.current - travel;
+    offset.current.subVectors(tp, step.look).applyAxisAngle(UP_AXIS, step.orbit * held);
+    camera.position.copy(step.look).add(offset.current);
+    camera.lookAt(step.look);
+
+    if (held >= step.hold && !fired.current) { fired.current = true; onDone(); }
   });
   return null;
 }
@@ -1532,6 +1916,78 @@ function EdgeSide({ titolo, url, snippet, onOpenPdf }: {
 // Connessione concettuale doc↔doc: sempre visibile (sottile, ambra, opacità ∝
 // forza), con una "tube" invisibile spessa come bersaglio facile per il mouse;
 // si illumina all'hover e all'apertura del pannello.
+// Connessione PROPOSTA dall'AI, non ancora salvata. Si distingue a colpo
+// d'occhio da quelle reali: tratteggiata e con un respiro luminoso se accettata,
+// spenta e grigia se scartata — così l'anteprima si legge senza leggenda. Il
+// click sull'arco cambia la scelta.
+const PREVIEW_OFF_COLOR = new THREE.Color('#6b7090');
+function PreviewConnection({ from, to, arcIndex, arcCount, color, strength, accepted, focused, onOver, onMove, onOut, onClick }: {
+  from: THREE.Vector3; to: THREE.Vector3; arcIndex: number; arcCount: number;
+  color: string; strength: number; accepted: boolean; focused: boolean;
+  onOver: (e: { nativeEvent: PointerEvent }) => void;
+  onMove: (e: { nativeEvent: PointerEvent }) => void;
+  onOut: () => void;
+  onClick: () => void;
+}) {
+  const curve = useMemo(() => curveOfFan(from, to, arcIndex, arcCount), [from, to, arcIndex, arcCount]);
+  const points = useMemo(() => curve.getPoints(32), [curve]);
+  // Stesso bersaglio "generoso" degli archi reali: tratto centrale, estremi
+  // liberi così l'hover dei nodi PDF continua a vincere.
+  const hoverCurve = useMemo(() => {
+    const N = 22;
+    const pts: THREE.Vector3[] = [];
+    for (let i = 0; i <= N; i++) pts.push(curve.getPoint(0.16 + 0.68 * (i / N)));
+    return new THREE.CatmullRomCurve3(pts);
+  }, [curve]);
+  const onColor = useMemo(() => new THREE.Color(color), [color]);
+  const hiColor = useMemo(() => new THREE.Color(color).lerp(new THREE.Color('#ffffff'), 0.35), [color]);
+  const w = Math.max(0, Math.min(1, strength));
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const lineRef = useRef<any>(null);
+  // Comparsa morbida: la proposta "sboccia" invece di apparire di scatto.
+  const grow = useRef(0);
+
+  useFrame((state, dt) => {
+    const ln = lineRef.current;
+    if (!ln) return;
+    grow.current = THREE.MathUtils.damp(grow.current, 1, 6, dt);
+    // Respiro: solo le proposte ACCETTATE pulsano — le scartate restano ferme e
+    // opache appena quel tanto che basta a ricordare che si possono recuperare.
+    const pulse = 0.62 + 0.3 * Math.sin(state.clock.elapsedTime * 2.6);
+    const fade = Math.min(1, grow.current * 1.5);
+    ln.material.opacity = (accepted ? (focused ? 1 : pulse) : focused ? 0.5 : 0.2) * fade;
+    ln.material.linewidth = (accepted ? (focused ? 3.4 : 1.5 + w * 1.6) : 0.9) * LW;
+    ln.material.color.copy(accepted ? (focused ? hiColor : onColor) : PREVIEW_OFF_COLOR);
+  });
+
+  return (
+    <group
+      onPointerOver={(e) => { e.stopPropagation(); onOver(e); }}
+      onPointerMove={(e) => { e.stopPropagation(); onMove(e); }}
+      onPointerOut={() => onOut()}
+      onClick={(e) => { e.stopPropagation(); onClick(); }}
+    >
+      <mesh>
+        <tubeGeometry args={[hoverCurve, 20, 52, 6, false]} />
+        <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+      </mesh>
+      <Line
+        ref={lineRef}
+        points={points}
+        worldUnits
+        dashed
+        dashSize={PDF_DOT * 1.6}
+        gapSize={PDF_DOT * 1.1}
+        color={color}
+        lineWidth={(1.5 + w * 1.6) * LW}
+        transparent
+        opacity={0}
+        toneMapped={false}
+      />
+    </group>
+  );
+}
+
 function DocConnection({ from, to, arcIndex, arcCount, revealDelay, show, color, strength, highlighted, dimmed, onOver, onMove, onOut, onClick }: {
   from: THREE.Vector3; to: THREE.Vector3; arcIndex: number; arcCount: number; revealDelay: number; show: boolean; color: string; strength: number; highlighted: boolean; dimmed: boolean;
   onOver: (e: { nativeEvent: PointerEvent }) => void;

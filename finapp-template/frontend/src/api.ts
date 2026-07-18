@@ -197,6 +197,21 @@ export const api = {
       body: JSON.stringify({ replace }),
     });
   },
+  // Anteprima: interroga l'AI ma NON salva nulla. I candidati hanno id
+  // provvisori (`p0`, `p1`, …) usati solo per la selezione nella UI.
+  previewConnections(replace = false) {
+    return request<{ candidates: Connection[]; staleCount: number; replace: boolean }>('/graph/connections/preview', {
+      method: 'POST',
+      body: JSON.stringify({ replace }),
+    });
+  },
+  // Conferma: salva SOLO i candidati scelti (il server li rivalida).
+  commitConnections(replace: boolean, connections: Connection[]) {
+    return request<{ connections: Connection[]; count: number; added: number; removed: number }>('/graph/connections/commit', {
+      method: 'POST',
+      body: JSON.stringify({ replace, connections }),
+    });
+  },
   clearConnections() {
     return request<{ connections: Connection[]; count: number }>('/graph/connections', { method: 'DELETE' });
   },

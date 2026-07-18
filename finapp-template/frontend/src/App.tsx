@@ -5,6 +5,7 @@ import {
   type CategoryPosition, type Connection, type FileItem, type GraphData, type GraphNode,
 } from './api';
 import { Graph } from './Graph';
+import { colorByKind, labelByKind } from './connectionKinds';
 
 // 3D view is heavy (Three.js): load it only when the user switches to 3D.
 const Graph3D = lazy(() => import('./Graph3D').then((m) => ({ default: m.Graph3D })));
@@ -133,6 +134,12 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
   const [files, setFiles] = useState<FileItem[]>([]);
   const [connections, setConnections] = useState<Connection[]>([]);
   const [linking, setLinking] = useState(false);
+  // Anteprima dei legami proposti dall'AI: si vedono sul grafo (tratteggiati) e
+  // nel pannello di revisione, e nulla viene salvato finché non si conferma.
+  const [preview, setPreview] = useState<{ replace: boolean; candidates: Connection[] } | null>(null);
+  const [accepted, setAccepted] = useState<Set<string>>(new Set());
+  const [previewFocus, setPreviewFocus] = useState<string | null>(null);
+  const [committing, setCommitting] = useState(false);
   const [connMenuOpen, setConnMenuOpen] = useState(false);
   const [manageConnsOpen, setManageConnsOpen] = useState(false);
   const [selectedConnIds, setSelectedConnIds] = useState<Set<string>>(new Set());
@@ -170,22 +177,62 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
     }
   }, []);
 
-  // (Ri)calcola in blocco le connessioni concettuali tra tutti i PDF con una sola
+  // Cerca in blocco le connessioni concettuali tra tutti i PDF con una sola
   // chiamata all'AI. Si attiva col pulsante dedicato, non a ogni upload.
+  // NON salva nulla: apre l'anteprima, dove i legami proposti si vedono sul
+  // grafo e si accettano o scartano uno per uno.
   async function buildConnections(replace = false) {
     setConnMenuOpen(false);
     setLinking(true);
     setError(null);
     try {
-      const res = await api.rebuildConnections(replace);
-      setConnections(res.connections);
-      setShowConnections(true); // mostra subito il risultato (con l'animazione a ponte)
-      if (!mode3d) setMode3d(true); // le connessioni si vedono nella vista 3D
+      const res = await api.previewConnections(replace);
+      setPreview({ replace, candidates: res.candidates });
+      setAccepted(new Set(res.candidates.map((c) => c.id))); // proposte tutte attive
+      setPreviewFocus(null);
+      setShowConnections(true); // le proposte si vedono insieme alle esistenti
+      if (!mode3d) setMode3d(true); // l'anteprima vive nella vista 3D
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Error while linking notes');
     } finally {
       setLinking(false);
     }
+  }
+
+  // Salva SOLO i legami accettati (il server li rivalida comunque).
+  async function commitPreview() {
+    if (!preview) return;
+    const chosen = preview.candidates.filter((c) => accepted.has(c.id));
+    if (chosen.length === 0) return;
+    setCommitting(true);
+    setError(null);
+    try {
+      const res = await api.commitConnections(preview.replace, chosen);
+      setConnections(res.connections);
+      setPreview(null);
+      setAccepted(new Set());
+      setPreviewFocus(null);
+      setShowConnections(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Error while saving connections');
+    } finally {
+      setCommitting(false);
+    }
+  }
+
+  // Chiude l'anteprima senza scrivere niente: il grafo resta com'era.
+  function cancelPreview() {
+    setPreview(null);
+    setAccepted(new Set());
+    setPreviewFocus(null);
+  }
+
+  function toggleCandidate(id: string) {
+    setAccepted((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
   }
 
   async function clearConnections() {
@@ -420,12 +467,12 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
                     <button type="button" className="w-full text-left px-3 py-2 rounded-lg hover:bg-primary/10 text-sm text-on-surface flex items-center gap-2"
                       onClick={() => buildConnections(false)}>
                       <span className="material-symbols-outlined text-[18px] text-primary">add_link</span>
-                      <span><span className="font-medium">Find new — add</span><br /><span className="text-xs text-on-surface-variant/70">Merge new links with the current ones</span></span>
+                      <span><span className="font-medium">Find new — add</span><br /><span className="text-xs text-on-surface-variant/70">Review the proposals, then add the ones you keep</span></span>
                     </button>
                     <button type="button" className="w-full text-left px-3 py-2 rounded-lg hover:bg-primary/10 text-sm text-on-surface flex items-center gap-2"
-                      onClick={() => { if (connections.length === 0 || window.confirm('Replace all current connections with a fresh AI result?')) buildConnections(true); }}>
+                      onClick={() => buildConnections(true)}>
                       <span className="material-symbols-outlined text-[18px] text-primary">refresh</span>
-                      <span><span className="font-medium">Find new — replace all</span><br /><span className="text-xs text-on-surface-variant/70">Recompute from scratch</span></span>
+                      <span><span className="font-medium">Find new — replace all</span><br /><span className="text-xs text-on-surface-variant/70">Recompute from scratch, review before saving</span></span>
                     </button>
                     <div className="my-1 h-px bg-outline-variant/20" />
                     <div className="px-3 pt-1 pb-1 text-label-sm text-on-surface-variant uppercase tracking-widest">Edit</div>
@@ -544,6 +591,11 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
                   connections={connections}
                   showConnections={showConnections}
                   onToggleConnections={() => setShowConnections((v) => !v)}
+                  onSetConnections={setShowConnections}
+                  previewConnections={preview?.candidates}
+                  previewAccepted={accepted}
+                  onTogglePreview={toggleCandidate}
+                  previewFocusId={previewFocus}
                   onSelect={setSelected}
                   selectedId={selected?.id}
                   onOpenPdf={(url, titolo, highlight) => setPdfView({ url, titolo, highlight })}
@@ -553,7 +605,36 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
             : <Graph data={graph} categories={categories} onSelect={setSelected} onDeselect={() => setSelected(null)} selectedId={selected?.id} focusId={focusId} query={query} />}
 
           {/* Info overlay "Focus Corrente" */}
-          {selected && <FocusPanel node={selected} onClose={() => setSelected(null)} onDelete={() => handleDelete(selected.id, selected.titolo)} />}
+          {selected && (
+            <FocusPanel
+              // Nodo sempre aggiornato: dopo un refresh() `selected` sarebbe stale,
+              // così il pannello riflette subito i PDF sostituiti.
+              node={graph.nodes.find((n) => n.id === selected.id) ?? selected}
+              busy={busyId === selected.id}
+              onReplacePdf={(slot, file) => handleAttachPdf(selected.id, file, slot)}
+              onPickPdf={(slot) => pickPdf(selected.id, slot)}
+              onClose={() => setSelected(null)}
+              onDelete={() => handleDelete(selected.id, selected.titolo)}
+            />
+          )}
+
+          {/* Anteprima delle connessioni proposte: pannello laterale (NON modale,
+              così il grafo dietro resta visibile e cliccabile). */}
+          {preview && (
+            <ConnectionReview
+              candidates={preview.candidates}
+              accepted={accepted}
+              busy={committing}
+              replace={preview.replace}
+              existingCount={connections.length}
+              titleOf={(id) => nodeTitleById.get(id) ?? '?'}
+              onToggle={toggleCandidate}
+              onSetAll={(on) => setAccepted(on ? new Set(preview.candidates.map((c) => c.id)) : new Set())}
+              onFocus={setPreviewFocus}
+              onConfirm={commitPreview}
+              onCancel={cancelPreview}
+            />
+          )}
 
           {/* Manage connections: select & delete useless links */}
           {manageConnsOpen && (
@@ -662,8 +743,164 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
   );
 }
 
-function FocusPanel({ node, onClose, onDelete }: { node: GraphNode; onClose: () => void; onDelete: () => void }) {
+// ─── Revisione dei legami proposti dall'AI ────────────────────
+// Pannello laterale (non modale) affiancato al grafo: ogni riga corrisponde a un
+// arco tratteggiato nella scena 3D. Passare sopra una riga accende l'arco
+// corrispondente, cliccare accetta o scarta — e lo stesso vale cliccando l'arco.
+// Niente viene salvato finché non si conferma.
+function ConnectionReview({ candidates, accepted, busy, replace, existingCount, titleOf, onToggle, onSetAll, onFocus, onConfirm, onCancel }: {
+  candidates: Connection[];
+  accepted: Set<string>;
+  busy: boolean;
+  // replace=true → confermando si sostituiscono TUTTE le connessioni attuali.
+  replace: boolean;
+  existingCount: number;
+  titleOf: (id: string) => string;
+  onToggle: (id: string) => void;
+  onSetAll: (on: boolean) => void;
+  onFocus: (id: string | null) => void;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const chosen = candidates.filter((c) => accepted.has(c.id)).length;
+
+  // Nessuna proposta: lo diciamo e basta, senza pannello di scelta.
+  if (candidates.length === 0) {
+    return (
+      <div className="absolute z-40 glass-panel stellar-border rounded-2xl p-5 w-80 anim-fadeUp" style={{ top: 16, right: 16 }}>
+        <div className="flex items-center gap-2 mb-2">
+          <span className="material-symbols-outlined text-on-surface-variant">search_off</span>
+          <h3 className="text-sm font-semibold text-on-surface">No new connections</h3>
+        </div>
+        <p className="text-[12.5px] text-on-surface-variant mb-4 leading-snug">
+          The AI didn't find any link that isn't already on your map.
+        </p>
+        <button type="button" onClick={onCancel} className="w-full bg-primary text-on-primary font-semibold rounded-xl py-2.5 hover:opacity-90 transition">
+          Close
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="absolute z-40 flex flex-col glass-panel stellar-border rounded-2xl anim-fadeUp"
+      style={{ top: 16, right: 16, bottom: 16, width: 380, maxWidth: 'calc(100% - 32px)' }}>
+      <div className="px-4 pt-4 pb-3 border-b border-outline-variant/20">
+        <div className="flex items-center justify-between mb-1">
+          <span className="text-label-sm uppercase tracking-widest text-primary">Proposed connections</span>
+          <span className="text-[11px] text-on-surface-variant/70">{chosen}/{candidates.length} kept</span>
+        </div>
+        <p className="text-[12.5px] text-on-surface-variant leading-snug">
+          Dashed lines on the map are the proposals. Click a line — or a row — to keep or discard it.
+        </p>
+        <div className="flex items-center gap-3 mt-2">
+          <button type="button" className="text-xs text-primary hover:underline" onClick={() => onSetAll(true)}>Keep all</button>
+          <button type="button" className="text-xs text-on-surface-variant hover:underline" onClick={() => onSetAll(false)}>Discard all</button>
+        </div>
+      </div>
+
+      <div className="flex-1 overflow-y-auto custom-scrollbar p-2" onMouseLeave={() => onFocus(null)}>
+        {candidates.map((c) => {
+          const on = accepted.has(c.id);
+          const color = colorByKind(c.kind);
+          return (
+            <button
+              key={c.id}
+              type="button"
+              onClick={() => onToggle(c.id)}
+              onMouseEnter={() => onFocus(c.id)}
+              className={`w-full text-left px-3 py-2.5 mb-1 rounded-xl flex items-start gap-2.5 transition ${on ? 'bg-primary/10 hover:bg-primary/15' : 'opacity-55 hover:opacity-80 hover:bg-white/5'}`}
+              style={on ? { boxShadow: `inset 3px 0 0 ${color}` } : undefined}
+            >
+              <span className="material-symbols-outlined text-[19px] mt-0.5 shrink-0" style={{ color: on ? color : 'rgba(255,255,255,0.35)' }}>
+                {on ? 'check_box' : 'check_box_outline_blank'}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-1.5 mb-0.5">
+                  <span className="block text-[13.5px] text-on-surface font-medium truncate flex-1">{c.concept}</span>
+                  <span className="text-[10px] text-on-surface-variant/60 shrink-0">{Math.round((c.strength ?? 0) * 100)}%</span>
+                </span>
+                <span className="block text-[11.5px] text-on-surface-variant/80 truncate mb-1">
+                  {titleOf(c.fileAId)} ↔ {titleOf(c.fileBId)}
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full shrink-0" style={{ background: color }} />
+                  <span className="text-[10.5px] uppercase tracking-wide" style={{ color }}>{labelByKind(c.kind)}</span>
+                </span>
+                {c.explanation && (
+                  <span className="block text-[11.5px] text-on-surface-variant/70 leading-snug mt-1"
+                    style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+                    {c.explanation}
+                  </span>
+                )}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* L'avviso compare qui, dove la sostituzione avviene davvero: alla ricerca
+          non era ancora stato toccato nulla. */}
+      {replace && existingCount > 0 && (
+        <div className="mx-3 mb-2 px-3 py-2 rounded-xl flex items-start gap-2 bg-error/10 border border-error/25">
+          <span className="material-symbols-outlined text-[18px] text-error mt-0.5">warning</span>
+          <span className="text-[11.5px] text-on-surface-variant leading-snug">
+            Confirming replaces your {existingCount} current connection{existingCount === 1 ? '' : 's'} with the selection above.
+          </span>
+        </div>
+      )}
+
+      <div className="px-4 py-3 border-t border-outline-variant/20 flex items-center gap-2">
+        <button type="button" disabled={busy} onClick={onCancel}
+          className="px-3 py-2.5 rounded-xl text-sm text-on-surface-variant hover:bg-white/5 disabled:opacity-40 transition">
+          Cancel
+        </button>
+        <button type="button" disabled={chosen === 0 || busy} onClick={onConfirm}
+          className="flex-1 bg-primary text-on-primary font-bold rounded-xl py-2.5 flex items-center justify-center gap-2 hover:opacity-90 disabled:opacity-40 transition shadow-lg shadow-primary/20">
+          <span className="material-symbols-outlined text-[20px]">{busy ? 'hourglass_top' : 'add_link'}</span>
+          {busy ? 'Saving…' : `Add ${chosen}`}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function FocusPanel({ node, busy, onReplacePdf, onPickPdf, onClose, onDelete }: {
+  node: GraphNode;
+  busy: boolean;
+  onReplacePdf: (slot: 'primary' | 'secondary', file: File) => void;
+  onPickPdf: (slot: 'primary' | 'secondary') => void;
+  onClose: () => void;
+  onDelete: () => void;
+}) {
   const top = Object.entries(node.categorie ?? {}).sort((a, b) => b[1] - a[1]).slice(0, 5);
+  // Slot su cui si sta trascinando un file, per evidenziare la zona giusta.
+  const [dragSlot, setDragSlot] = useState<'primary' | 'secondary' | null>(null);
+  // Primo PDF valido tra i file trascinati (per MIME o estensione).
+  const pdfFrom = (files: FileList) =>
+    Array.from(files).find((f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')) ?? null;
+
+  // Una zona di rilascio per uno slot: trascina un PDF oppure clicca per sceglierlo.
+  function DropSlot({ slot, label, present }: { slot: 'primary' | 'secondary'; label: string; present: boolean }) {
+    const active = dragSlot === slot;
+    return (
+      <button
+        type="button"
+        disabled={busy}
+        title={present ? `Replace the ${label} PDF (drag a file here or click)` : `Add the ${label} PDF (drag a file here or click)`}
+        onClick={() => onPickPdf(slot)}
+        onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); setDragSlot(slot); }}
+        onDragLeave={() => setDragSlot((c) => (c === slot ? null : c))}
+        onDrop={(e) => { e.preventDefault(); e.stopPropagation(); setDragSlot(null); const f = pdfFrom(e.dataTransfer.files); if (f) onReplacePdf(slot, f); }}
+        className={`flex-1 flex flex-col items-center justify-center gap-1 rounded-lg border border-dashed px-2 py-3 text-center transition disabled:opacity-50 ${active ? 'border-primary bg-primary/15' : 'border-outline-variant/40 hover:border-primary/60 hover:bg-primary/5'}`}
+      >
+        <span className={`material-symbols-outlined text-[20px] ${present ? 'text-primary' : 'text-on-surface-variant/70'}`}>{present ? 'task' : 'note_add'}</span>
+        <span className="text-[11px] font-medium text-on-surface">{label}</span>
+        <span className="text-[10px] text-on-surface-variant/70">{present ? 'Replace' : 'Add'} · drag or click</span>
+      </button>
+    );
+  }
+
   return (
     <div className="absolute z-30 w-80" style={{ top: 24, left: 24 }}>
       <div className="glass-panel stellar-border rounded-[1.25rem] p-5 shadow-2xl anim-fadeUp">
@@ -685,6 +922,17 @@ function FocusPanel({ node, onClose, onDelete }: { node: GraphNode; onClose: () 
             ))}
           </div>
         )}
+        {/* Sostituzione PDF: rimpiazza l'originale o l'inglese senza ricreare il nodo. */}
+        <div className="mb-4">
+          <div className="flex items-center justify-between mb-1.5">
+            <span className="text-label-sm text-on-surface-variant uppercase tracking-widest">Replace PDF</span>
+            {busy && <span className="material-symbols-outlined text-[16px] text-primary animate-pulse" title="Working…">hourglass_top</span>}
+          </div>
+          <div className="flex items-stretch gap-2">
+            <DropSlot slot="secondary" label="Original" present={!!node.url_pdf} />
+            <DropSlot slot="primary" label="English" present={!!node.url_pdf_en} />
+          </div>
+        </div>
         <div className="flex items-center gap-2">
           {/* Primario (inglese) ha la precedenza; mostriamo anche il secondario se c'è. */}
           {node.url_pdf_en && (
